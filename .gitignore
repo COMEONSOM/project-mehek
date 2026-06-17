@@ -89,6 +89,7 @@ htmlcov/
 # Local runtime data
 # =========================
 data/memory/
+data/sessions/
 data/tts/
 data/recordings/
 data/temp/
