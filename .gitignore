@@ -90,6 +90,7 @@ htmlcov/
 # =========================
 data/memory/
 data/sessions/
+data/sessions/*.json
 data/tts/
 data/recordings/
 data/temp/
