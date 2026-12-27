@@ -101,8 +101,12 @@ htmlcov/
 # =========================
 data/memory/
 data/sessions/
+<<<<<<< HEAD
 data/behaviour/
 data/personalization/
+=======
+data/sessions/*.json
+>>>>>>> origin/main
 data/tts/
 data/recordings/
 data/screenshots/
