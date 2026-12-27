@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from configs.settings import settings
+
 logger = logging.getLogger(__name__)
 
 CHROMA_PATH = Path("data/memory/chroma")
@@ -43,8 +45,8 @@ class ChromaStore:
     of the pipeline can still run.
     """
 
-    def __init__(self, path: Path = CHROMA_PATH) -> None:
-        self._path = path
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = Path(path) if path is not None else settings.memory_dir
         self._client = None
         self._collection = None
         self._available = False

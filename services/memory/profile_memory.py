@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from configs.settings import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -51,7 +53,11 @@ class ProfileMemory:
     }
 
     def __init__(self, storage_path: str | Path | None = None) -> None:
-        self.storage_path = Path(storage_path) if storage_path else self.DEFAULT_PATH
+        self.storage_path = (
+            Path(storage_path)
+            if storage_path
+            else settings.data_root / "memory" / "profile.json"
+        )
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         self._data: dict[str, ProfileRecord] = self._load()
 

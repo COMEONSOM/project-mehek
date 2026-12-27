@@ -1,0 +1,329 @@
+import { app, BrowserWindow, ipcMain } from "electron";
+import { ChildProcessWithoutNullStreams, spawn } from "child_process";
+import * as fs from "fs";
+import * as path from "path";
+
+let mainWindow: BrowserWindow | null = null;
+let pythonProc: ChildProcessWithoutNullStreams | null = null;
+let stdoutBuffer = "";
+let rendererReady = false;
+let backendReady = false;
+let startupTimer: NodeJS.Timeout | null = null;
+let eventQueue: Record<string, unknown>[] = [];
+
+function getLogDir(): string {
+  const dir = path.join(app.getPath("userData"), "logs");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function redactSecrets(text: string): string {
+  return text.replace(/(AIza[0-9A-Za-z_-]{20,}|(api[_-]?key|password|token|secret)\s*[:=]\s*\S+)/gi, "[REDACTED]");
+}
+
+function writeLog(filename: string, line: string): void {
+  try {
+    const logPath = path.join(getLogDir(), filename);
+    const stamp = new Date().toISOString();
+    fs.appendFileSync(logPath, `${stamp} ${redactSecrets(line)}\n`, "utf-8");
+  } catch {
+    // ignore logging failure
+  }
+}
+
+function logInfo(msg: string): void {
+  writeLog("electron-main.log", `[INFO] ${msg}`);
+}
+
+function logError(msg: string): void {
+  writeLog("electron-main.log", `[ERROR] ${msg}`);
+  writeLog("application-errors.log", `[ERROR] ${msg}`);
+}
+
+function resolveBackendRoot(): string {
+  if (app.isPackaged) {
+    const packaged = path.join(process.resourcesPath, "backend");
+    if (fs.existsSync(path.join(packaged, "services", "bridge", "electron_bridge.py"))) {
+      return packaged;
+    }
+  }
+  const devRoot = path.resolve(__dirname, "..", "..");
+  if (fs.existsSync(path.join(devRoot, "services", "bridge", "electron_bridge.py"))) {
+    return devRoot;
+  }
+  if (process.env.MEHEK_ROOT && fs.existsSync(process.env.MEHEK_ROOT)) {
+    return process.env.MEHEK_ROOT;
+  }
+  return devRoot;
+}
+
+function resolvePythonExecutable(backendRoot: string): string {
+  if (process.env.MEHEK_PYTHON && fs.existsSync(process.env.MEHEK_PYTHON)) {
+    return process.env.MEHEK_PYTHON;
+  }
+  const venvPython = path.join(backendRoot, ".venv", "Scripts", "python.exe");
+  if (fs.existsSync(venvPython)) {
+    return venvPython;
+  }
+  return "python";
+}
+
+function sendEventToRenderer(event: Record<string, unknown>): void {
+  if (rendererReady && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("mehek:event", event);
+  } else {
+    eventQueue.push(event);
+  }
+}
+
+function flushEventQueue(): void {
+  if (!rendererReady || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  while (eventQueue.length > 0) {
+    const evt = eventQueue.shift();
+    if (evt) {
+      mainWindow.webContents.send("mehek:event", evt);
+    }
+  }
+}
+
+function clearStartupTimer(): void {
+  if (startupTimer) {
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  }
+}
+
+function startPythonBridge(): void {
+  stopPythonBridge();
+  backendReady = false;
+  clearStartupTimer();
+
+  const backendRoot = resolveBackendRoot();
+  const pythonExe = resolvePythonExecutable(backendRoot);
+  const bridgeScript = path.join(backendRoot, "services", "bridge", "electron_bridge.py");
+  const logDir = getLogDir();
+
+  logInfo(`Starting Python backend. isPackaged=${app.isPackaged} backendRoot=${backendRoot} pythonExe=${pythonExe}`);
+
+  if (!fs.existsSync(bridgeScript)) {
+    const errMsg = `Python bridge script not found at ${bridgeScript}`;
+    logError(errMsg);
+    sendEventToRenderer({
+      type: "backend_status",
+      status: "error",
+      message: errMsg,
+    });
+    return;
+  }
+
+  const sitePackages = path.join(backendRoot, "site-packages");
+  const pythonPathParts = [backendRoot];
+  if (fs.existsSync(sitePackages)) {
+    pythonPathParts.push(sitePackages);
+  }
+  if (process.env.PYTHONPATH) {
+    pythonPathParts.push(process.env.PYTHONPATH);
+  }
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONIOENCODING: "utf-8",
+    PYTHONUNBUFFERED: "1",
+    PYTHONPATH: pythonPathParts.join(path.delimiter),
+    MEHEK_LOG_DIR: logDir,
+  };
+
+  if (app.isPackaged) {
+    const userDataDir = path.join(app.getPath("userData"), "data");
+    fs.mkdirSync(userDataDir, { recursive: true });
+    env.MEHEK_DATA_DIR = userDataDir;
+
+    const appDataEnv = path.join(app.getPath("userData"), ".env");
+    const mehekEnv = path.join(app.getPath("appData"), "Mehek", ".env");
+    if (fs.existsSync(appDataEnv)) {
+      env.MEHEK_ENV_FILE = appDataEnv;
+    } else if (fs.existsSync(mehekEnv)) {
+      env.MEHEK_ENV_FILE = mehekEnv;
+    }
+  }
+
+  try {
+    pythonProc = spawn(pythonExe, ["-u", "-m", "services.bridge.electron_bridge"], {
+      cwd: backendRoot,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (err) {
+    const msg = `Failed to spawn Python backend: ${String(err)}`;
+    logError(msg);
+    sendEventToRenderer({ type: "backend_status", status: "error", message: msg });
+    return;
+  }
+
+  logInfo(`Spawned Python backend PID=${pythonProc.pid ?? "unknown"}`);
+  sendEventToRenderer({ type: "backend_status", status: "starting" });
+
+  startupTimer = setTimeout(() => {
+    if (!backendReady) {
+      const msg = `Backend startup timed out after 25s. Check logs at ${logDir}`;
+      logError(msg);
+      sendEventToRenderer({ type: "backend_status", status: "error", message: msg });
+    }
+  }, 25000);
+
+  pythonProc.on("error", (err) => {
+    clearStartupTimer();
+    const msg = `Python process error: ${err.message}`;
+    logError(msg);
+    sendEventToRenderer({ type: "backend_status", status: "error", message: msg });
+  });
+
+  pythonProc.stdout.on("data", (chunk: Buffer) => {
+    stdoutBuffer += chunk.toString("utf-8");
+    const lines = stdoutBuffer.split(/\r?\n/);
+    stdoutBuffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed.type === "ready") {
+          backendReady = true;
+          clearStartupTimer();
+          logInfo(`Received READY event from Python backend (pid=${String(parsed.pid ?? "")})`);
+        } else if (parsed.type === "assistant_response" || parsed.type === "error") {
+          logInfo(`IPC Response: type=${String(parsed.type)} id=${String(parsed.id ?? "none")}`);
+        }
+        sendEventToRenderer(parsed);
+      } catch {
+        logError(`Malformed non-JSON line on Python stdout: ${trimmed}`);
+      }
+    }
+  });
+
+  pythonProc.stderr.on("data", (chunk: Buffer) => {
+    const msg = chunk.toString("utf-8").trim();
+    if (msg) {
+      writeLog("python-bridge.log", `[STDERR] ${msg}`);
+    }
+  });
+
+  pythonProc.on("exit", (code) => {
+    clearStartupTimer();
+    backendReady = false;
+    const msg = `Python backend exited (code ${code ?? -1}).`;
+    logError(msg);
+    sendEventToRenderer({
+      type: "backend_status",
+      status: "crashed",
+      code: code ?? -1,
+      message: msg,
+    });
+    pythonProc = null;
+  });
+}
+
+function stopPythonBridge(): void {
+  clearStartupTimer();
+  if (pythonProc) {
+    logInfo(`Stopping Python backend PID=${pythonProc.pid ?? "unknown"}`);
+    try {
+      pythonProc.kill();
+    } catch {
+      // ignore
+    }
+    pythonProc = null;
+  }
+}
+
+function resolveBrandingIcon(): string | undefined {
+  const icoPath = path.join(__dirname, "..", "assets", "branding", "mehek-icon.ico");
+  if (fs.existsSync(icoPath)) {
+    return icoPath;
+  }
+  const pngPath = path.join(__dirname, "..", "assets", "branding", "mehek-icon-256.png");
+  if (fs.existsSync(pngPath)) {
+    return pngPath;
+  }
+  return undefined;
+}
+
+function createWindow(): void {
+  rendererReady = false;
+  const windowIcon = resolveBrandingIcon();
+  mainWindow = new BrowserWindow({
+    width: 1120,
+    height: 760,
+    minWidth: 860,
+    minHeight: 600,
+    backgroundColor: "#0e1116",
+    title: "Only Mehek",
+    icon: windowIcon,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.webContents.once("did-finish-load", () => {
+    rendererReady = true;
+    flushEventQueue();
+    if (backendReady) {
+      sendEventToRenderer({ type: "ready", voice_state: "idle" });
+    }
+  });
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, "..", "dist", "index.html"));
+  }
+
+  mainWindow.on("closed", () => {
+    rendererReady = false;
+    mainWindow = null;
+  });
+}
+
+ipcMain.handle("mehek:send", (_event, command: Record<string, unknown>) => {
+  if (!pythonProc || pythonProc.killed) {
+    return { ok: false, error: "Python backend is not running." };
+  }
+  logInfo(`IPC Request: type=${String(command.type ?? "")} id=${String(command.id ?? "none")}`);
+  pythonProc.stdin.write(JSON.stringify(command) + "\n", "utf-8");
+  return { ok: true };
+});
+
+ipcMain.handle("mehek:restart", () => {
+  logInfo("Restarting Python backend on user request.");
+  startPythonBridge();
+  return { ok: true };
+});
+
+app.whenReady().then(() => {
+  logInfo("Only Mehek application starting.");
+  createWindow();
+  startPythonBridge();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on("before-quit", () => {
+  logInfo("Only Mehek shutting down.");
+  stopPythonBridge();
+});
+
+app.on("window-all-closed", () => {
+  stopPythonBridge();
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});

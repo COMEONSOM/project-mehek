@@ -35,11 +35,12 @@ class WakeWordDetector:
         "wake up",
         "hey mehek",
         "okay mehek",
+        "buddy",
         "mehek",
         "mehek mehek",
         "mehek on the system",
         "on the system mehek",
-        "on the system",
+        "turn on the system",
     )
 
     MAX_PREFIX_WORDS = 3

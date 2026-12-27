@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import concurrent.futures
+import logging
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+from google.genai import types
+
+from configs.settings import settings
+from services.automation import desktop
+from services.automation.browser_controller import BrowserController
+from services.automation.chrome_profiles import ChromeProfileManager
+from services.automation.file_manager import FileManager
+from services.automation.shell_controller import ShellController
+from services.automation.windows_controller import WindowsController
+
+logger = logging.getLogger(__name__)
 
 
 class CommandStatus(str, Enum):
@@ -18,105 +32,710 @@ class CommandStatus(str, Enum):
 class CommandResult:
     status: CommandStatus
     message: str
-    data: Dict[str, Any]
+    data: Dict[str, Any] = field(default_factory=dict)
+    needs_followup_reasoning: bool = False
 
 
 CommandHandler = Callable[[Dict[str, Any]], CommandResult]
 
 
+@dataclass
+class ActionDefinition:
+    """Validated action metadata + Gemini function declaration schema."""
+
+    name: str
+    description: str
+    parameters_schema: Dict[str, Any]
+    handler: CommandHandler
+    requires_confirmation: bool = False
+    needs_followup_reasoning: bool = False
+    timeout_seconds: float = 15.0
+
+    def to_function_declaration(self) -> types.FunctionDeclaration:
+        return types.FunctionDeclaration(
+            name=self.name,
+            description=self.description,
+            parameters=self.parameters_schema,
+        )
+
+
 class CommandRegistry:
     """
-    Registers and executes automation commands.
-
-    Use this as the bridge between:
-    - router.py
-    - planner.py
-    - actual computer/browser/task execution
+    Strict action registry with validated function names, parameter schemas,
+    execution timeouts, and confirmation gates for sensitive actions.
     """
 
     def __init__(self) -> None:
-        self._handlers: Dict[str, CommandHandler] = {}
+        self._actions: Dict[str, ActionDefinition] = {}
 
-    def register(self, name: str, handler: CommandHandler) -> None:
-        """
-        Register a new command handler.
-        """
+    def register_action(self, action: ActionDefinition) -> None:
+        key = self._normalize(action.name)
+        action.name = key
+        self._actions[key] = action
+
+    def register(
+        self,
+        name: str,
+        handler: CommandHandler,
+        *,
+        description: str = "",
+        parameters_schema: Optional[Dict[str, Any]] = None,
+        requires_confirmation: bool = False,
+        needs_followup_reasoning: bool = False,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
         key = self._normalize(name)
-        self._handlers[key] = handler
+        self._actions[key] = ActionDefinition(
+            name=key,
+            description=description or f"Execute {key}",
+            parameters_schema=parameters_schema or {"type": "OBJECT", "properties": {}},
+            handler=handler,
+            requires_confirmation=requires_confirmation,
+            needs_followup_reasoning=needs_followup_reasoning,
+            timeout_seconds=timeout_seconds or settings.action_timeout_seconds,
+        )
 
     def unregister(self, name: str) -> None:
-        """
-        Remove a command handler.
-        """
-        key = self._normalize(name)
-        self._handlers.pop(key, None)
+        self._actions.pop(self._normalize(name), None)
 
     def has(self, name: str) -> bool:
-        """
-        Check whether a handler exists.
-        """
-        return self._normalize(name) in self._handlers
+        return self._normalize(name) in self._actions
 
-    def execute(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> CommandResult:
+    def get(self, name: str) -> Optional[ActionDefinition]:
+        return self._actions.get(self._normalize(name))
+
+    def list_commands(self) -> List[str]:
+        return sorted(self._actions.keys())
+
+    def get_gemini_tools(self) -> List[types.Tool]:
+        """Build Gemini Function Calling Tool declarations for all registered actions."""
+        if not self._actions:
+            return []
+        declarations = [
+            action.to_function_declaration() for action in self._actions.values()
+        ]
+        return [types.Tool(function_declarations=declarations)]
+
+    def execute(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        *,
+        confirmed: bool = False,
+    ) -> CommandResult:
         """
-        Execute a registered handler by name.
+        Validate and execute a registered action with timeout and confirmation checks.
         """
         key = self._normalize(name)
-        handler = self._handlers.get(key)
+        action = self._actions.get(key)
+        args = arguments if isinstance(arguments, dict) else {}
 
-        if handler is None:
+        if action is None:
             return CommandResult(
                 status=CommandStatus.FAILED,
-                message=f"No handler registered for command: {name}",
-                data={"command": name, "arguments": arguments or {}},
+                message=f"Action '{name}' is not registered in the allowlisted command registry.",
+                data={"command": name, "arguments": args},
+            )
+
+        validation_error = self._validate_arguments(action.parameters_schema, args)
+        if validation_error:
+            return CommandResult(
+                status=CommandStatus.FAILED,
+                message=validation_error,
+                data={"command": key, "arguments": args},
+            )
+
+        if action.requires_confirmation and settings.confirm_risky and not confirmed:
+            return CommandResult(
+                status=CommandStatus.PENDING_CONFIRMATION,
+                message=f"Action '{key}' requires explicit user confirmation before execution.",
+                data={"command": key, "arguments": args, "requires_confirmation": True},
             )
 
         try:
-            return handler(arguments or {})
-        except Exception as exc:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(action.handler, args)
+                result = future.result(timeout=action.timeout_seconds)
+                result.needs_followup_reasoning = action.needs_followup_reasoning
+                return result
+        except concurrent.futures.TimeoutError:
             return CommandResult(
                 status=CommandStatus.FAILED,
-                message=str(exc),
-                data={"command": name, "arguments": arguments or {}},
+                message=f"Action '{key}' timed out after {action.timeout_seconds:.1f}s.",
+                data={"command": key, "arguments": args},
+            )
+        except Exception as exc:
+            logger.exception("CommandRegistry execution error for %s", key)
+            return CommandResult(
+                status=CommandStatus.FAILED,
+                message=f"Action '{key}' failed: {exc}",
+                data={"command": key, "arguments": args},
             )
 
-    def list_commands(self) -> list[str]:
-        """
-        Return all registered command names.
-        """
-        return sorted(self._handlers.keys())
+    @staticmethod
+    def _validate_arguments(schema: Dict[str, Any], args: Dict[str, Any]) -> Optional[str]:
+        required = schema.get("required", []) or []
+        for field_name in required:
+            val = args.get(field_name)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                return f"Missing required argument '{field_name}'."
+        return None
 
     @staticmethod
     def _normalize(name: str) -> str:
         return name.strip().lower().replace(" ", "_").replace("-", "_")
 
 
+def _wrap_desktop_result(
+    payload: Dict[str, Any],
+    *,
+    needs_followup_reasoning: bool = False,
+) -> CommandResult:
+    ok = bool(payload.get("success", False))
+    message = str(payload.get("message", "Done." if ok else "Action failed."))
+    return CommandResult(
+        status=CommandStatus.SUCCESS if ok else CommandStatus.FAILED,
+        message=message,
+        data=payload,
+        needs_followup_reasoning=needs_followup_reasoning,
+    )
+
+
 def build_default_registry() -> CommandRegistry:
     """
-    Create a registry with a few safe starter handlers.
-    Replace these with your real automation implementations later.
+    Create the default deterministic action registry for all AI providers
+    and the Level 1 Fast Command Matcher.
     """
     registry = CommandRegistry()
+    profile_mgr = ChromeProfileManager()
+    browser_ctrl = BrowserController(profile_mgr)
+    win_ctrl = WindowsController()
+    file_mgr = FileManager()
+    shell_ctrl = ShellController()
 
-    def noop_handler(arguments: Dict[str, Any]) -> CommandResult:
-        return CommandResult(
-            status=CommandStatus.SUCCESS,
-            message="Command acknowledged.",
-            data=arguments,
-        )
+    registry.register(
+        "open_chrome",
+        lambda args: _wrap_desktop_result(
+            profile_mgr.open_in_profile(
+                url=args.get("url"),
+                profile_name=args.get("profile_name"),
+            )
+            if args.get("profile_name")
+            else desktop.open_chrome(url=args.get("url"))
+        ),
+        description="Open Google Chrome browser, optionally using a named profile and/or navigating to a URL.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "url": {
+                    "type": "STRING",
+                    "description": "Optional website URL to open in Chrome.",
+                },
+                "profile_name": {
+                    "type": "STRING",
+                    "description": "Optional Chrome profile name or alias (e.g. Personal, Work, University).",
+                },
+            },
+        },
+        needs_followup_reasoning=False,
+    )
 
-    def confirm_handler(arguments: Dict[str, Any]) -> CommandResult:
-        return CommandResult(
-            status=CommandStatus.PENDING_CONFIRMATION,
-            message="This command requires confirmation before execution.",
-            data=arguments,
-        )
+    registry.register(
+        "search_google",
+        lambda args: _wrap_desktop_result(
+            browser_ctrl.search_google(
+                query=str(args.get("query", "")),
+                profile_name=args.get("profile_name"),
+            )
+        ),
+        description="Search Google for a topic or query, optionally using a specific Chrome profile.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {
+                    "type": "STRING",
+                    "description": "The search query to look up on Google.",
+                },
+                "profile_name": {
+                    "type": "STRING",
+                    "description": "Optional Chrome profile name or alias.",
+                },
+            },
+            "required": ["query"],
+        },
+        needs_followup_reasoning=False,
+    )
 
-    registry.register("open_app", noop_handler)
-    registry.register("open_browser", noop_handler)
-    registry.register("type_text", noop_handler)
-    registry.register("click", noop_handler)
-    registry.register("wait", noop_handler)
-    registry.register("confirm_required", confirm_handler)
+    registry.register(
+        "search_youtube",
+        lambda args: _wrap_desktop_result(
+            browser_ctrl.search_youtube(
+                query=str(args.get("query", "")),
+                profile_name=args.get("profile_name"),
+            )
+        ),
+        description="Search YouTube for a video or topic, optionally using a specific Chrome profile.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "YouTube search query."},
+                "profile_name": {"type": "STRING", "description": "Optional Chrome profile name or alias."},
+            },
+            "required": ["query"],
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "open_website",
+        lambda args: _wrap_desktop_result(
+            browser_ctrl.open_site(
+                site_or_url=str(args.get("url", "")),
+                profile_name=args.get("profile_name"),
+            )
+        ),
+        description="Open a website or supported service (YouTube, WhatsApp Web, Gmail, Instagram, GitHub, etc.), optionally in a specific Chrome profile.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "url": {
+                    "type": "STRING",
+                    "description": "Website name or URL to open.",
+                },
+                "profile_name": {
+                    "type": "STRING",
+                    "description": "Optional Chrome profile name or alias.",
+                },
+            },
+            "required": ["url"],
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "list_chrome_profiles",
+        lambda args: _wrap_desktop_result(browser_ctrl.list_chrome_profiles()),
+        description="List installed Google Chrome profiles and configured aliases.",
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "launch_application",
+        lambda args: _wrap_desktop_result(
+            desktop.launch_application(app_name=str(args.get("app_name", "")))
+        ),
+        description="Launch an installed desktop application by name (e.g. notepad, calculator, vscode, spotify, explorer).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "app_name": {
+                    "type": "STRING",
+                    "description": "Name of the installed application to launch.",
+                }
+            },
+            "required": ["app_name"],
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "open_folder",
+        lambda args: _wrap_desktop_result(desktop.open_folder(folder=str(args.get("folder", "")))),
+        description="Open a local folder in File Explorer (e.g. downloads, documents, desktop, or a folder path).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "folder": {
+                    "type": "STRING",
+                    "description": "Folder name alias (downloads, documents, desktop, pictures, home) or path.",
+                }
+            },
+            "required": ["folder"],
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "find_local_document",
+        lambda args: _wrap_desktop_result(
+            desktop.find_local_document(
+                query=str(args.get("query", "")),
+                folder=args.get("folder"),
+            ),
+            needs_followup_reasoning=True,
+        ),
+        description="Search local user folders (Documents, Desktop, Downloads) for a file matching a name.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {
+                    "type": "STRING",
+                    "description": "Filename or partial filename to search for.",
+                },
+                "folder": {
+                    "type": "STRING",
+                    "description": "Optional specific folder alias or path to search within.",
+                },
+            },
+            "required": ["query"],
+        },
+        needs_followup_reasoning=True,
+    )
+
+    registry.register(
+        "take_screenshot",
+        lambda args: _wrap_desktop_result(
+            desktop.take_screenshot(filename=args.get("filename"))
+        ),
+        description="Take a screenshot of the current primary display and save it.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "filename": {
+                    "type": "STRING",
+                    "description": "Optional output filename for the screenshot.",
+                }
+            },
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "list_files",
+        lambda args: _wrap_desktop_result(
+            desktop.list_files(folder=str(args.get("folder", "desktop"))),
+            needs_followup_reasoning=True,
+        ),
+        description="List files and subdirectories in a local folder.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "folder": {
+                    "type": "STRING",
+                    "description": "Folder alias or path to list.",
+                }
+            },
+            "required": ["folder"],
+        },
+        needs_followup_reasoning=True,
+    )
+
+    registry.register(
+        "read_file_text",
+        lambda args: _wrap_desktop_result(
+            desktop.read_file_text(file_path=str(args.get("file_path", ""))),
+            needs_followup_reasoning=True,
+        ),
+        description="Read text content from a local file.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "file_path": {
+                    "type": "STRING",
+                    "description": "Path to the local file to read.",
+                }
+            },
+            "required": ["file_path"],
+        },
+        needs_followup_reasoning=True,
+    )
+
+    registry.register(
+        "create_or_update_file",
+        lambda args: _wrap_desktop_result(
+            desktop.create_or_update_file(
+                file_path=str(args.get("file_path", "")),
+                content=str(args.get("content", "")),
+            )
+        ),
+        description="Create or overwrite a local text file. Requires user confirmation.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "file_path": {
+                    "type": "STRING",
+                    "description": "Destination file path.",
+                },
+                "content": {
+                    "type": "STRING",
+                    "description": "Text content to write to the file.",
+                },
+            },
+            "required": ["file_path", "content"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
+        "delete_file",
+        lambda args: _wrap_desktop_result(
+            desktop.delete_file(file_path=str(args.get("file_path", "")))
+        ),
+        description="Delete a local file. Destructive action that requires explicit user confirmation.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "file_path": {
+                    "type": "STRING",
+                    "description": "Path to the file to delete.",
+                }
+            },
+            "required": ["file_path"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+
+    # ── Windows OS Information & Control ──────────────────────────────────────
+    registry.register(
+        "get_datetime",
+        lambda args: _wrap_desktop_result(win_ctrl.get_datetime()),
+        description="Get the current local date and time.",
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "get_battery_status",
+        lambda args: _wrap_desktop_result(win_ctrl.get_battery_status()),
+        description="Check current battery percentage and charging status.",
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "get_ram_usage",
+        lambda args: _wrap_desktop_result(win_ctrl.get_ram_usage()),
+        description="Check current system RAM usage.",
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "get_cpu_info",
+        lambda args: _wrap_desktop_result(win_ctrl.get_cpu_info()),
+        description="Check CPU processor and core count information.",
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "get_disk_space",
+        lambda args: _wrap_desktop_result(win_ctrl.get_disk_space(drive=str(args.get("drive", "C:\\")))),
+        description="Check available disk space on a drive.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"drive": {"type": "STRING", "description": "Drive path, e.g. C:\\"}},
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "check_network_connectivity",
+        lambda args: _wrap_desktop_result(win_ctrl.check_network_connectivity()),
+        description="Check whether the computer has active internet connectivity.",
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "list_running_applications",
+        lambda args: _wrap_desktop_result(win_ctrl.list_running_applications(), needs_followup_reasoning=True),
+        description="List currently running Windows application processes.",
+        needs_followup_reasoning=True,
+    )
+    registry.register(
+        "adjust_volume",
+        lambda args: _wrap_desktop_result(win_ctrl.adjust_volume(action=str(args.get("action", "mute")), steps=int(args.get("steps", 3)))),
+        description="Adjust system audio volume (up, down, mute, unmute).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "action": {"type": "STRING", "description": "up, down, mute, or unmute"},
+                "steps": {"type": "INTEGER", "description": "Optional volume step count"},
+            },
+            "required": ["action"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "set_brightness",
+        lambda args: _wrap_desktop_result(win_ctrl.set_brightness(level=int(args.get("level", 70)))),
+        description="Set screen brightness percentage (0-100) if supported.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"level": {"type": "INTEGER", "description": "Brightness 0-100"}},
+            "required": ["level"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "change_wallpaper",
+        lambda args: _wrap_desktop_result(win_ctrl.change_wallpaper(image_path=str(args.get("image_path", "")))),
+        description="Change the Windows desktop wallpaper to an image file. Requires confirmation.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"image_path": {"type": "STRING", "description": "Path to wallpaper image"}},
+            "required": ["image_path"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "lock_workstation",
+        lambda args: _wrap_desktop_result(win_ctrl.lock_workstation()),
+        description="Lock the Windows workstation. Requires confirmation.",
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+
+    # ── Extended File & Shell Operations ──────────────────────────────────────
+    registry.register(
+        "search_pdfs",
+        lambda args: _wrap_desktop_result(
+            file_mgr.search_documents(
+                query=str(args.get("query", "")),
+                extension=".pdf",
+                folder=args.get("folder"),
+                sort_by_recent=bool(args.get("sort_by_recent", False)),
+                latest_only=bool(args.get("latest_only", False)),
+            ),
+            needs_followup_reasoning=True,
+        ),
+        description="Search local folders for PDF files matching an optional keyword.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Optional keyword in filename"},
+                "folder": {"type": "STRING", "description": "Optional folder alias or path"},
+                "sort_by_recent": {"type": "BOOLEAN", "description": "Sort newest first"},
+                "latest_only": {"type": "BOOLEAN", "description": "Return only the newest matching PDF"},
+            },
+        },
+        needs_followup_reasoning=True,
+    )
+    registry.register(
+        "search_documents",
+        lambda args: _wrap_desktop_result(
+            file_mgr.search_documents(
+                query=str(args.get("query", "")),
+                extension=args.get("extension"),
+                folder=args.get("folder"),
+                sort_by_recent=bool(args.get("sort_by_recent", False)),
+                latest_only=bool(args.get("latest_only", False)),
+            ),
+            needs_followup_reasoning=True,
+        ),
+        description="Search local folders (Downloads, Documents, Desktop) for documents.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING"},
+                "extension": {"type": "STRING"},
+                "folder": {"type": "STRING"},
+                "sort_by_recent": {"type": "BOOLEAN"},
+                "latest_only": {"type": "BOOLEAN"},
+            },
+        },
+        needs_followup_reasoning=True,
+    )
+    registry.register(
+        "recent_files",
+        lambda args: _wrap_desktop_result(
+            file_mgr.recent_files(folder=str(args.get("folder", "downloads"))),
+            needs_followup_reasoning=True,
+        ),
+        description="List recently modified files in a folder (default: downloads).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"folder": {"type": "STRING", "description": "Folder alias or path"}},
+        },
+        needs_followup_reasoning=True,
+    )
+    registry.register(
+        "create_folder",
+        lambda args: _wrap_desktop_result(file_mgr.create_folder(folder_path=str(args.get("folder_path", "")))),
+        description="Create a new local folder.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"folder_path": {"type": "STRING", "description": "Folder path to create"}},
+            "required": ["folder_path"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "rename_file",
+        lambda args: _wrap_desktop_result(
+            file_mgr.rename_file(source_path=str(args.get("source_path", "")), new_name=str(args.get("new_name", "")))
+        ),
+        description="Rename a local file. Requires confirmation.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "source_path": {"type": "STRING"},
+                "new_name": {"type": "STRING"},
+            },
+            "required": ["source_path", "new_name"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "copy_file",
+        lambda args: _wrap_desktop_result(
+            file_mgr.copy_file(source_path=str(args.get("source_path", "")), destination_path=str(args.get("destination_path", "")))
+        ),
+        description="Copy a local file to a destination.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"source_path": {"type": "STRING"}, "destination_path": {"type": "STRING"}},
+            "required": ["source_path", "destination_path"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "move_file",
+        lambda args: _wrap_desktop_result(
+            file_mgr.move_file(source_path=str(args.get("source_path", "")), destination_path=str(args.get("destination_path", "")))
+        ),
+        description="Move a local file to a destination. Requires confirmation.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"source_path": {"type": "STRING"}, "destination_path": {"type": "STRING"}},
+            "required": ["source_path", "destination_path"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "extract_zip",
+        lambda args: _wrap_desktop_result(
+            file_mgr.extract_zip(zip_path=str(args.get("zip_path", "")), destination_folder=args.get("destination_folder"))
+        ),
+        description="Extract a ZIP archive safely.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"zip_path": {"type": "STRING"}, "destination_folder": {"type": "STRING"}},
+            "required": ["zip_path"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "find_duplicates",
+        lambda args: _wrap_desktop_result(
+            file_mgr.find_duplicates(folder=str(args.get("folder", "downloads"))),
+            needs_followup_reasoning=True,
+        ),
+        description="Find duplicate files in a folder by SHA-256 content hash.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"folder": {"type": "STRING"}},
+        },
+        needs_followup_reasoning=True,
+    )
+    registry.register(
+        "run_diagnostic",
+        lambda args: _wrap_desktop_result(
+            shell_ctrl.run_diagnostic(preset_name=str(args.get("preset_name", ""))),
+            needs_followup_reasoning=True,
+        ),
+        description="Run a safe, read-only diagnostic preset (python_version, node_version, pip_list, git_status, pytest).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"preset_name": {"type": "STRING"}},
+            "required": ["preset_name"],
+        },
+        needs_followup_reasoning=True,
+    )
 
     return registry

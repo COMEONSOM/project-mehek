@@ -1,368 +1,180 @@
 # Mehek
 
-> A fully local, voice-enabled personal AI assistant designed to understand its user, retain context across sessions, and grow into an intelligent desktop companion.
+> An adaptive, voice-controlled, multi-engine Personal Desktop AI Assistant powered by a deterministic fast-path engine, Google Gemini Cloud, and an optional local AI fallback.
 
 ---
 
-## Overview
+## Architecture Overview
 
-Mehek is a local-first assistant project built around natural voice interaction, persistent layered memory, and an extensible orchestration layer designed to grow into a full desktop automation and vision system.
+Mehek uses a **Three-Level Adaptive Intelligence Architecture**:
 
-The project is intentionally designed to stay usable on local hardware, avoid cloud dependency for core operation, and feel like a companion rather than a generic chatbot.
-
-The current direction delivers:
-
-- voice-based conversations with natural pause handling
-- local speech recognition via Faster Whisper
-- local LLM reasoning via Ollama and Qwen
-- persistent layered memory with profile locking and correction handling
-- profile-aware, context-grounded responses
-- clean speech output via Piper TTS with progressive text reveal
-- a foundation for future desktop automation, browser control, and vision
-
----
-
-## Architecture
+1. **Level 1 — Deterministic Command Engine (`services/automation/fast_commands.py`)**: Instant, zero-AI, zero-cost execution for predictable desktop, website, Chrome profile, system-info, volume, and approved custom workflow commands.
+2. **Level 2 — Google Gemini Cloud (`services/ai/llm.py`, `services/ai/provider.py`)**: Primary AI reasoning and native Function Calling for complex, multi-step, or unfamiliar requests, protected by `UsageBudgetTracker` (`services/ai/budget.py`).
+3. **Level 3 — Optional Local AI Fallback (`LocalAIProvider`)**: Secondary fallback (Ollama HTTP adapter when `LOCAL_FALLBACK_ENABLED=true` and an installed model exists) if Gemini is unavailable or the daily budget is reached. All providers share the same validated `CommandRegistry`.
 
 ```text
-Microphone
+User Input (Voice / Terminal)
     ↓
-Faster Whisper (STT)
+Level 1: FastCommandMatcher (exact / regex / profile / custom workflows)
+    ├── Match → CommandRegistry → Immediate Confirmation (0 API calls)
+    └── Unmatched
+            ↓
+        AIProviderManager (Zero-Cost Budget Guard)
+            ├── Level 2: Gemini Cloud (Function Calling / Reasoning)
+            └── Level 3: Optional Local AI Fallback (if enabled & available)
+                    ↓
+                CommandRegistry (Validation + Confirmation Gates)
     ↓
-Utterance Detector (pause & completion analysis)
-    ↓
-Orchestrator (core/orchestrator.py)
-    ↓
-Memory Manager
-    ├── Profile Memory      ← authoritative, locked, correctable
-    ├── Session Summary     ← short-term conversation digest
-    └── ChromaDB Retrieval  ← long-term vector memory, ranked
-    ↓
-Prompt Builder
-    [Base rules] → [Profile facts] → [Session summary] → [Memories] → [History] → [User]
-    ↓
-Ollama + Qwen 3
-    ↓
-Speech Formatter (clean output for voice)
-    ↓
-Piper TTS
-    ↓
-Async Playback + Progressive Text Reveal
-    ↓
-Listens again
-```
-
-### Memory Layer Design
-
-Mehek uses a three-layer memory model. Each layer has a distinct role and authority level:
-
-| Layer | File | Authority | Persistence | Purpose |
-|-------|------|-----------|-------------|---------|
-| Profile Memory | `profile_memory.py` | Highest — locked facts | Permanent JSON | Name, pronunciation, color, location, stable identity facts |
-| Session Memory | `session_memory.py` | Medium | In-session | Short digest of current conversation |
-| Vector Memory | `chroma_store.py` | Lowest — approximate | Persistent ChromaDB | Long-term facts, preferences, notes, projects |
-
-**Key design rule:** Profile facts are never stored in ChromaDB. Profile memory is the authoritative source. ChromaDB holds everything else. The prompt always shows profile first, memories second, with an explicit instruction to trust profile over memory on conflict.
-
----
-
-## Current State
-
-### Completed
-
-- Microphone recording pipeline with silence detection
-- Faster Whisper speech-to-text integration
-- Utterance completion detection for natural pause handling
-- Ollama-based local LLM integration (Qwen 3)
-- Session history with configurable trim
-- Session summary memory (refreshed every N turns)
-- Structured profile memory with field locking and correction support
-- Memory extraction and fact classification
-- ChromaDB long-term vector memory
-- Multi-signal retrieval ranking (overlap, category, confidence, recency, vector distance)
-- Profile-to-memory deduplication in context builder
-- Correctable locked facts via explicit `force=True` path
-- Separate authoritative prompt injection: profile → session → memories
-- Speech formatting for clean TTS output
-- Piper-based local text-to-speech
-- Async speech playback with progressive text reveal synced to speech duration
-- Dynamic user label from profile (no hardcoded names)
-- Per-turn loop extracted to `_run_turn()` for clean reuse
-
-### In Progress
-
-- More accurate memory extraction from natural speech
-- Better profile locking and correction confidence thresholds
-- Improved utterance completion detection for longer pauses
-- Interruption handling while speaking
-- More natural conversation pacing
-
-### Planned — Phase 2
-
-- Wake word detection
-- Streaming LLM responses
-- More human-like speech timing
-- Interruption and barge-in handling
-
-### Planned — Phase 3
-
-- Browser automation via Playwright
-- Desktop automation via PyAutoGUI
-- Application launching and window control
-
-### Planned — Phase 4
-
-- Screenshot analysis
-- OCR via Tesseract
-- Screen-aware responses and context
-
-### Planned — Phase 5 (Jarvis-level)
-
-- Knowledge graph style memory
-- Workflow learning and task planning
-- Multi-step autonomous execution
-- Long-term personalization across topics and habits
-- Multi-agent orchestration
-
----
-
-## Project Structure
-
-```text
-project-mehek/
-
-├── core/
-│   ├── orchestrator.py          ← main conversation controller (Mehek class)
-│   ├── assistant.py
-│   ├── conversation_manager.py
-│   └── context_manager.py
-│
-├── services/
-│   ├── ai/
-│   │   └── llm.py               ← Ollama client wrapper
-│   ├── automation/              ← future: Playwright, PyAutoGUI
-│   ├── memory/
-│   │   ├── memory_manager.py    ← coordinates all memory layers
-│   │   ├── profile_memory.py    ← structured, locked profile facts
-│   │   ├── memory_extractor.py  ← extracts facts from transcripts
-│   │   ├── session_memory.py    ← short-term session digest
-│   │   └── chroma_store.py      ← ChromaDB vector storage and retrieval
-│   ├── vision/                  ← future: screenshot, OCR
-│   └── voice/
-│       ├── microphone.py        ← recording and silence detection
-│       ├── speech_to_text.py    ← Faster Whisper transcription
-│       ├── text_to_speech.py    ← Piper TTS generation
-│       ├── speaker.py           ← async playback wrapper
-│       ├── speech_formatter.py  ← cleans output before speaking
-│       └── utterance_detector.py ← detects if user is done speaking
-│
-├── scripts/                     ← dev and test scripts
-├── data/
-│   ├── recordings/
-│   ├── screenshots/
-│   ├── memory/                  ← profile.json, ChromaDB files
-│   └── logs/
-├── models/
-│   ├── whisper/
-│   └── tts/
-├── requirements.txt
-├── .env
-└── README.md
+Behavioural Capture Engine (SQLite) → Quantitative Analytics → Controlled Proposals
 ```
 
 ---
 
-## Technology Stack
+## Environment Configuration
 
-| Layer | Technology |
-|-------|-----------|
-| Speech-to-text | Faster Whisper |
-| LLM reasoning | Ollama + Qwen 3 |
-| Vector memory | ChromaDB |
-| Profile memory | Custom JSON with field locking |
-| Text-to-speech | Piper TTS |
-| Future: browser | Playwright |
-| Future: desktop | PyAutoGUI, PyGetWindow |
-| Future: vision | Pillow, Tesseract OCR |
+Copy `.env.example` to `.env` and configure your settings:
+
+```env
+# Google Gemini Cloud (Level 2 Primary)
+GEMINI_API_KEY=your_api_key
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_TEMPERATURE=0.4
+GEMINI_MAX_OUTPUT_TOKENS=1200
+GEMINI_TIMEOUT_SECONDS=30
+GEMINI_MAX_RETRIES=2
+
+# Multi-Engine AI & Zero-Cost Budget Protection
+AI_PRIMARY_PROVIDER=gemini
+AI_FALLBACK_PROVIDER=ollama
+LOCAL_FALLBACK_ENABLED=false
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=
+
+GEMINI_ENABLED=true
+GEMINI_FREE_TIER_ONLY=true
+GEMINI_DAILY_REQUEST_LIMIT=250
+GEMINI_USAGE_FILE=data/behaviour/usage_budget.json
+
+# Assistant & Privacy Behaviour
+MEHEK_WAKE_WORD=hey mehek
+MEHEK_VOICE_MODE=true
+MEHEK_CONFIRM_RISKY=true
+MEHEK_ACTION_TIMEOUT_SECONDS=15
+MEHEK_BEHAVIOUR_DB=data/behaviour/behaviour.db
+MEHEK_BEHAVIOUR_RETENTION_DAYS=90
+MEHEK_STORE_RAW_TRANSCRIPTS=false
+```
+
+- **Security:** `.env` is excluded via `.gitignore`. Never commit API keys or expose them in frontend/public configs.
+- **Zero-Cost Protection:** `UsageBudgetTracker` enforces `GEMINI_DAILY_REQUEST_LIMIT`, tracks daily token/request counts, and never initiates paid upgrades. Set `GEMINI_ENABLED=false` to run offline using only Level 1 deterministic commands (and Level 3 local fallback if enabled).
 
 ---
 
-## Setup
+## Key Capabilities & System Actions
 
-### 1. Clone the repository
+All actions are registered in `services/automation/commands.py` and executed through validated, deterministic controllers (never arbitrary AI-generated shell commands).
 
-```bash
-git clone <repository-url>
-cd project-mehek
-```
+### Browser & Chrome Profile Management
+- **Supported Websites (`services/automation/browser_controller.py`)**: Google Search, YouTube, WhatsApp Web, Instagram, Facebook, Gmail, Google Drive, Google Maps, LinkedIn, GitHub, and Google AI Studio, plus URL-encoded Google & YouTube searches.
+- **Multi-Profile Chrome Support (`services/automation/chrome_profiles.py`)**:
+  - Reads non-sensitive profile metadata (`Local State` `info_cache` display names and directories) without ever accessing passwords, cookies, or credential databases.
+  - Supports human-friendly aliases (`Personal`, `Work`, `University`, `Openroot`, etc.) and website-to-profile mappings in `data/personalization/browser_profiles.json`.
+  - Supports profile-aware commands such as `"Open WhatsApp using Personal profile"` or `"Search Google for MBA Finance using University profile"`. If multiple profiles exist without a default, Mehek asks you to choose rather than guessing.
 
-### 2. Create a virtual environment
+### Windows OS, File & Controlled Shell Automation
+- **Application Launching (`services/automation/desktop.py`)**: Chrome, Edge, VS Code, File Explorer, Notepad, Paint, Calculator, Task Manager, Control Panel, Windows Settings, Windows Terminal, PowerShell, Command Prompt, Snipping Tool, and Start Menu shortcuts.
+- **System Info & Control (`services/automation/windows_controller.py`)**: Date/time, battery status, RAM usage, CPU info, disk space, network connectivity, running/installed apps, volume/mute, WMI brightness, wallpaper change (**confirmed**), and workstation lock (**confirmed**).
+- **File Management (`services/automation/file_manager.py`)**: Search files/PDFs, recent files, create folders, copy/rename/move files (**confirmed**), organize folders, ZIP extraction (with zip-slip path traversal guard), and SHA-256 duplicate detection.
+- **Controlled Shell Diagnostics (`services/automation/shell_controller.py`)**: Risk-classified (`LOW` / `MEDIUM` / `HIGH`) execution with timeouts and output limits, supporting read-only presets (`python_version`, `node_version`, `pip_list`, `git_status`, `pytest`) and log inspection. High-risk commands are never executed automatically.
 
-**Windows**
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-```
+### Voice & Offline Speech Recognition
+- **Offline STT (`services/voice/speech_to_text.py`)**: Uses Faster-Whisper for offline speech recognition. English is supported offline with high accuracy; Bengali (`bn`) is supported offline via multilingual Whisper (higher-capacity Whisper models improve Bengali accuracy). Unsupported languages report their limitation rather than silently calling a cloud STT API.
+- **Future Real-Time Voice (`services/voice/live_interface.py`)**: Modular `VoiceInputPort`, `VoiceOutputPort`, and `GeminiLiveSessionInterface` prepared for Electron + React and Gemini Live API integration.
 
-**Linux / macOS**
-```bash
-python -m venv .venv
-source .venv/bin/activate
-```
+---
 
-### 3. Install dependencies
+## Behavioural Capture, Analytics & Personalization
+
+1. **Behavioural Capture Engine (`services/behaviour/capture.py`)**:
+   - Stores normalized intents, command signatures, executed actions, `execution_source` (`deterministic_fast_path`, `gemini_tool`, `gemini_chat`, `ollama`), `fallback_used` events, latency, corrections, and explicit vs. inferred preferences in SQLite (`data/behaviour/behaviour.db`).
+   - **Privacy:** Raw transcripts are not stored by default (`MEHEK_STORE_RAW_TRANSCRIPTS=false`), sensitive tokens are redacted, and expired records can be purged via `purge_expired()`.
+2. **Quantitative Analytics (`services/behaviour/analytics.py`)**:
+   - Computes Task Success Rate, First Attempt Success Rate, User Correction Rate, Command Frequency, Repeated Workflow Frequency, Average & Median Response Time, Action Failure Rate, Workflow Reuse Rate, Fast-Path Rate, and Fallback Event Count.
+3. **Continuous Personalization (`services/behaviour/personalization.py`)**:
+   - Generates structured improvement proposals (`data/personalization/improvement_proposals.json`) for repeated workflows, custom natural-language workflows (`propose_custom_workflow`), command aliases, prompt refinements, and slow paths.
+   - All impactful proposals require explicit user approval before activation.
+
+---
+
+## Running & Testing
+
+### Install dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-### 4. Install Playwright (optional — browser automation)
+### Run in Terminal Mode (no microphone required)
 
 ```bash
-python -m playwright install chromium
+python app.py --text
 ```
 
-### 5. Install and configure Ollama
+Available terminal management commands:
+- `/analytics` — Show quantitative behavioural metrics
+- `/analyze` — Run improvement proposal analysis cycle
+- `/proposals` — List pending improvement proposals
+- `/approve <id>` / `/reject <id>` — Approve or reject a proposal
+- `/actions` — List registered system actions
+- `/budget` — Show daily Gemini API request & token budget usage
 
-Download and install Ollama from [ollama.com](https://ollama.com), then:
-
-```bash
-ollama --version
-ollama pull qwen3:8b
-```
-
-### 6. Configure environment
-
-Create a `.env` file:
-
-```env
-OLLAMA_MODEL=
-OLLAMA_TEMPERATURE=
-OLLAMA_CONTEXT=
-```
-
-### 7. Run
+### Run in Voice Mode (CLI)
 
 ```bash
 python app.py
 ```
 
----
+### Run Electron + React Desktop Application
 
-## Memory Behavior Reference
-
-### How stable facts work
-
-When the user says:
-
-- `"My name is Somu."` → stored in profile, locked
-- `"Pronounce it So-mu."` → stored as `preferred_pronunciation`, locked
-- `"My favorite color is blue."` → stored in profile, locked
-
-These facts are locked after the first confident write. They will not be overwritten by low-confidence or ambiguous input.
-
-### How corrections work
-
-When the user says `"Actually, call me Somnath"` — the memory extractor detects the correction signal (`actually`, `no`, `I mean`, etc.) and triggers `force=True`, which overrides the locked value. The correction is logged and the new value is locked in its place.
-
-### How the prompt sees memory
-
-The model always receives memory in this order:
-
-```
-[Authoritative profile block]   ← trusted, permanent
-[Session summary]               ← recent conversation digest
-[Relevant memories]             ← retrieved, approximate
+```bash
+cd desktop
+npm install
+npm run build
+npm start
 ```
 
-An explicit instruction in the memories block tells the model to defer to the profile if there is a conflict. Profile facts and memory facts are never mixed into one block.
+### Build Windows Installer (`.exe` with Desktop Shortcut)
 
-### Known STT edge cases
+```bash
+cd desktop
+npm run dist:win
+```
 
-- `"Somu"` may be transcribed as `"Sumu"`, `"Soma"`, or `"So-mu"` by Whisper
-- `"mic"` may be transcribed as `"Mike"`
-- The system prompt tells the model to prefer the stored profile name over noisy transcripts
-- Corrections should be explicit (`"No, my name is..."`) for the correction path to trigger reliably
+Installer output: `desktop/release/Only Mehek Setup.exe`
 
----
+### Official Branding Assets
 
-## Conversation Behavior Goals
+- Original permanent source icon (never overwrite or modify): `desktop/assets/branding/mehek-symbol.png`
+- Generated Windows & UI variants (`mehek-icon.ico`, `mehek-icon-512.png`, `mehek-icon-256.png`, `mehek-icon-128.png`, `mehek-icon-64.png`, `mehek-icon-32.png`) are stored alongside it in `desktop/assets/branding/` and referenced by Electron, `electron-builder`, and the React UI.
 
-Mehek is shaped to:
+### Run Automated Tests
 
-- respond warmly and naturally, not like a generic assistant
-- keep replies to one to three sentences unless more is requested
-- respect stored profile facts exactly as written
-- address the user by their stored name (read from profile at runtime)
-- handle natural pauses without cutting the user off mid-thought
-- not use emojis or markdown in spoken output
-- reveal text progressively while speaking, not all at once
+```bash
+# Python backend & voice suite
+pytest -v
 
----
+# Desktop React/TypeScript suite
+cd desktop
+npm test
+```
 
-## Roadmap to Jarvis-Level
+Current test suite (`tests/`):
+- `tests/test_fast_command_execution.py` — Deterministic fast-path routing, URL encoding, ambiguity fallback, confirmation gates, and source analytics
+- `tests/test_master_upgrade.py` — Chrome profiles, supported websites, Windows OS controls, file/ZIP safety, shell risk classification, budget guard, local fallback, custom workflows, and offline STT language assessment
+- `tests/test_mehek_migration.py` — Cloud-only/no-Ollama verification, Gemini config & offline error handling, registry validation, single-turn vs. follow-up reasoning, and behavioural analytics
 
-The project is designed to grow through five phases. Each phase builds on the previous without breaking the voice pipeline.
+#to run Text Mode:
+.venv\Scripts\python.exe app.py --text
 
-### Phase 1 — Stability (current)
-
-- voice pipeline stabilization
-- reliable profile memory with locking and corrections
-- more accurate memory extraction from speech
-- stronger prompt discipline
-- natural utterance completion detection
-- cleaner speech output
-
-### Phase 2 — Interaction
-
-- wake word detection (no manual trigger needed)
-- streaming LLM responses for lower perceived latency
-- interruption and barge-in handling
-- more human-like speech timing and rhythm
-
-### Phase 3 — Automation
-
-- browser control via Playwright (open tabs, fill forms, read pages)
-- desktop control via PyAutoGUI (mouse, keyboard, window management)
-- application launching
-- command-driven workflow execution
-
-### Phase 4 — Vision
-
-- screenshot capture and analysis
-- OCR for reading on-screen text
-- screen-aware responses (Mehek knows what is visible)
-- visual task understanding
-
-### Phase 5 — Advanced Intelligence
-
-- knowledge graph style memory (facts with relationships, not just vectors)
-- workflow learning (remembers how you work, not just what you say)
-- multi-step task planning and autonomous execution
-- long-term personalization across topics, habits, and preferences
-- multi-agent orchestration for complex tasks
-
----
-
-## Development Notes
-
-The project is being refined in these active areas:
-
-- utterance detection and pause handling
-- speech output quality for edge cases
-- structured profile memory and correction confidence
-- retrieval ranking and context deduplication
-- response style consistency
-- local-only operation
-
-Keep all changes compatible with the existing voice pipeline. Test changes to one layer without breaking adjacent layers. The voice pipeline is the core user experience — stability there takes priority over new features.
-
----
-
-## License
-
-MIT License — Openroot Systems
-
-## Author
-
-Somnath Banerjee
+#to run Voice Mode:
+.venv\Scripts\python.exe app.py

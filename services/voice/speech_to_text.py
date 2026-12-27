@@ -93,3 +93,34 @@ class SpeechToText:
         if language:
             return {"language": language}
         return {}
+
+    @staticmethod
+    def get_language_support_info(language_code: str = "en") -> Dict[str, Any]:
+        """
+        Report offline Faster-Whisper language support without silently
+        falling back to cloud STT.
+        """
+        code = (language_code or "en").strip().lower()
+        if code in {"en", "english"}:
+            return {
+                "language": "en",
+                "offline_supported": True,
+                "engine": "faster-whisper",
+                "note": "English is supported offline with high accuracy.",
+            }
+        if code in {"bn", "bengali", "bangla"}:
+            return {
+                "language": "bn",
+                "offline_supported": True,
+                "engine": "faster-whisper",
+                "note": (
+                    "Bengali is supported offline via multilingual Whisper, though "
+                    "the default 'base' model has lower accuracy than 'small'/'medium'."
+                ),
+            }
+        return {
+            "language": code,
+            "offline_supported": False,
+            "engine": "faster-whisper",
+            "note": f"Offline recognition for '{code}' is not verified; cloud STT is not enabled silently.",
+        }

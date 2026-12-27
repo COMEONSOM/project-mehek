@@ -1,22 +1,47 @@
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
+import uuid
+from dataclasses import dataclass, field
 from threading import Event
+from typing import Any, Callable, Dict, List, Optional
 
-from services.ai.llm import get_default_client
+from configs.settings import settings
+from services.ai.budget import UsageBudgetTracker
+from services.ai.llm import (
+    GeminiConfigError,
+    GeminiConnectionError,
+    GeminiError,
+    LLMClient,
+    get_default_client,
+)
+from services.ai.provider import AIProviderManager, GeminiProvider, LocalAIProvider
+from services.automation.commands import CommandRegistry, CommandResult, CommandStatus, build_default_registry
+from services.automation.fast_commands import FastCommandMatcher
+from services.behaviour.analytics import BehaviouralAnalytics
+from services.behaviour.capture import BehaviouralCaptureEngine
+from services.behaviour.personalization import PersonalizationEngine
 from services.memory.memory_manager import MemoryManager
 from services.memory.session_memory import SessionMemory
-from services.voice.barge_in import BargeInMonitor
-from services.voice.microphone import MicrophoneRecorder
-from services.voice.sentence_buffer import SentenceBuffer
-from services.voice.speaker import PlaybackHandle, Speaker
 from services.voice.speech_formatter import SpeechFormatter
-from services.voice.speech_queue import SpeechQueue
-from services.voice.speech_to_text import SpeechToText
-from services.voice.text_to_speech import PiperTTS
-from services.voice.utterance_detector import UtteranceDetector
-from services.voice.wakeword import WakeWordDetector
+
+logger = logging.getLogger(__name__)
+
+ConfirmCallback = Callable[[str, dict], bool]
+
+
+@dataclass
+class PendingAction:
+    """Stateful deterministic action awaiting user selection (e.g. Chrome profile)."""
+
+    action_name: str
+    arguments: Dict[str, Any] = field(default_factory=dict)
+    pending_selection: str = "chrome_profile"
+    available_profiles: List[Dict[str, Any]] = field(default_factory=list)
+    created_at: float = 0.0
 
 
 class Mehek:
@@ -33,53 +58,129 @@ class Mehek:
         "terminate session",
         "go offline",
         "sleep now",
+        "i will see you soon",
+        "i will see you later",
+        "i will talk to you later",
+        "talk to you later",
     )
 
     MAX_HISTORY_MESSAGES = 20
     SUMMARY_REFRESH_TURNS = 10
     TEXT_REVEAL_TICK_SECONDS = 0.03
     MAX_CONTINUATION_ATTEMPTS = 4
+    MAX_TOOL_CALLS_PER_TURN = 3
+    PENDING_ACTION_TIMEOUT_SECONDS = 120.0
 
-    def __init__(self) -> None:
-        self.recorder = MicrophoneRecorder()
-        self.stt = SpeechToText()
-        self.llm = get_default_client()
-        self.memory = MemoryManager()
-        self.session_memory = SessionMemory()
+    def __init__(
+        self,
+        *,
+        voice_enabled: Optional[bool] = None,
+        llm: Optional[LLMClient] = None,
+        provider_manager: Optional[AIProviderManager] = None,
+        budget: Optional[UsageBudgetTracker] = None,
+        registry: Optional[CommandRegistry] = None,
+        fast_matcher: Optional[FastCommandMatcher] = None,
+        memory: Optional[MemoryManager] = None,
+        session_memory: Optional[SessionMemory] = None,
+        capture: Optional[BehaviouralCaptureEngine] = None,
+        analytics: Optional[BehaviouralAnalytics] = None,
+        personalization: Optional[PersonalizationEngine] = None,
+    ) -> None:
+        settings.ensure_dirs()
 
-        self.tts = PiperTTS()
-        self.speaker = Speaker(self.tts)
-        self.speech_queue = SpeechQueue(self.speaker)
+        self.session_id = uuid.uuid4().hex[:12]
+        self.llm = llm or get_default_client()
+        self.budget = budget or UsageBudgetTracker()
+        self.provider_manager = provider_manager or AIProviderManager(
+            primary=GeminiProvider(self.llm),
+            fallback=LocalAIProvider(),
+            budget=self.budget,
+        )
+        self.registry = registry or build_default_registry()
+        self.memory = memory or MemoryManager()
+        self.session_memory = session_memory or SessionMemory()
+
+        self.capture = capture or BehaviouralCaptureEngine()
+        self.analytics = analytics or BehaviouralAnalytics(self.capture)
+        self.personalization = personalization or PersonalizationEngine(
+            capture=self.capture,
+            analytics=self.analytics,
+        )
+        self.fast_matcher = fast_matcher or FastCommandMatcher(
+            custom_aliases=self.personalization.get_aliases(),
+            custom_workflows=self.personalization.get_workflows(),
+        )
 
         self.formatter = SpeechFormatter()
-        self.wakeword = WakeWordDetector(self.recorder, self.stt)
         self._reply_cancelled = Event()
-        self._barge_in = BargeInMonitor(on_interrupt=self._handle_barge_in)
-
         self.history: list[dict[str, str]] = []
+        self.session_actions: list[str] = []
         self.turn_count = 0
+        self._pending_action: Optional[PendingAction] = None
+        self.pending_action_timeout_seconds = self.PENDING_ACTION_TIMEOUT_SECONDS
+
+        self.voice_enabled = settings.voice_mode if voice_enabled is None else voice_enabled
+        self.recorder = None
+        self.stt = None
+        self.tts = None
+        self.speaker = None
+        self.speech_queue = None
+        self.wakeword = None
+        self._barge_in = None
+
+        if self.voice_enabled:
+            self._init_voice_pipeline()
+
+    def _init_voice_pipeline(self) -> None:
+        try:
+            from services.voice.barge_in import BargeInMonitor
+            from services.voice.microphone import MicrophoneRecorder
+            from services.voice.speaker import Speaker
+            from services.voice.speech_queue import SpeechQueue
+            from services.voice.speech_to_text import SpeechToText
+            from services.voice.text_to_speech import PiperTTS
+            from services.voice.wakeword import WakeWordDetector
+
+            self.recorder = MicrophoneRecorder()
+            self.stt = SpeechToText()
+            self.tts = PiperTTS()
+            self.speaker = Speaker(self.tts)
+            self.speech_queue = SpeechQueue(self.speaker)
+            self.wakeword = WakeWordDetector(self.recorder, self.stt)
+            self._barge_in = BargeInMonitor(on_interrupt=self._handle_barge_in)
+        except Exception as exc:
+            logger.warning("Voice pipeline unavailable (%s). Falling back to text mode.", exc)
+            self.voice_enabled = False
 
     # ------------------------------------------------------------------ #
     # Public entry points                                                #
     # ------------------------------------------------------------------ #
 
     def run_once(self) -> None:
+        if not self.voice_enabled or not self.wakeword:
+            user_text = input(f"\n{self._user_label()}: ").strip()
+            if user_text:
+                self._process_user_text(user_text, speak=False)
+            return
+
         activation = self.wakeword.wait_for_activation()
         text = activation.remainder.strip()
         if not text:
             text = self.smart_listen().strip()
 
         if text:
-            self._process_user_text(text)
+            self._process_user_text(text, speak=True)
 
     def run_forever(self) -> None:
-        print("\nMehek is online.")
+        if not self.voice_enabled or not self.wakeword:
+            self.run_text_loop()
+            return
 
+        print("\nMehek is online (Voice Mode).")
         activation = self.wakeword.wait_for_activation()
         print("\nWake word detected.")
 
         pending_text = activation.remainder.strip()
-
         while True:
             if pending_text:
                 user_text = pending_text
@@ -90,7 +191,29 @@ class Mehek:
             if not user_text:
                 continue
 
-            if not self._process_user_text(user_text):
+            if not self._process_user_text(user_text, speak=True):
+                break
+
+        print("\nMehek terminated.")
+
+    def run_text_loop(self) -> None:
+        """Interactive terminal text loop (no microphone required)."""
+        print("\nMehek is online (Terminal Mode). Type 'exit' to quit, or '/help' for commands.")
+        while True:
+            try:
+                user_text = input(f"\n{self._user_label()}: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nMehek terminated.")
+                break
+
+            if not user_text:
+                continue
+
+            if user_text.startswith("/"):
+                self._handle_cli_command(user_text)
+                continue
+
+            if not self._process_user_text(user_text, speak=False):
                 break
 
         print("\nMehek terminated.")
@@ -99,45 +222,40 @@ class Mehek:
     # Per-turn logic                                                     #
     # ------------------------------------------------------------------ #
 
-    def _run_turn(self, initial_text: str = "") -> bool:
-        """
-        Execute one full conversation turn.
-
-        Returns True to continue, False to stop (exit command detected).
-        """
-        user_text = self.smart_listen(initial_text=initial_text).strip()
-
-        if not user_text:
-            print("\nUnable to hear you!")
-            return True
-
-        return self._process_user_text(user_text)
-
-    def _process_user_text(self, user_text: str) -> bool:
-        """
-        Process one user turn inside the active conversation session.
-        """
+    def _process_user_text(
+        self,
+        user_text: str,
+        *,
+        speak: bool = True,
+        confirm_callback: Optional[ConfirmCallback] = None,
+    ) -> bool:
         self._reply_cancelled.clear()
-        self.speech_queue.resume()
-        self.speech_queue.clear()
+        if self.speech_queue:
+            self.speech_queue.resume()
+            self.speech_queue.clear()
 
-        print(f"\n{self._user_label()}: {user_text}")
+        if speak:
+            print(f"\n{self._user_label()}: {user_text}")
 
         if self._is_exit_command(user_text):
             self._remember(user_text)
             self._add_to_history("user", user_text)
+            if len(self.session_actions) >= 2:
+                self.capture.record_workflow(session_id=self.session_id, actions=self.session_actions)
             try:
                 self._refresh_session_summary()
             except Exception as exc:
-                print(f"\nSummary warning: {exc}")
+                logger.warning("Summary warning: %s", exc)
 
-            self._interrupt_speech()
-            self._safe_speak("Goodbye. I'll be here when you need me.")
+            if speak and self.speaker:
+                self._interrupt_speech()
+                self._safe_speak("Goodbye. I'll be here when you need me.")
+            else:
+                print("\nMehek: Goodbye. I'll be here when you need me.")
             return False
 
         self._remember(user_text)
-
-        response = self.think(user_text)
+        response = self.think(user_text, speak=speak, confirm_callback=confirm_callback)
 
         self._add_to_history("user", user_text)
         if response and not self._reply_cancelled.is_set():
@@ -145,7 +263,6 @@ class Mehek:
 
         self.turn_count += 1
         self._maybe_refresh_session_summary()
-
         return True
 
     # ------------------------------------------------------------------ #
@@ -153,12 +270,12 @@ class Mehek:
     # ------------------------------------------------------------------ #
 
     def smart_listen(self, initial_text: str = "") -> str:
-        """
-        Record one or more utterance segments until the transcript looks complete.
-        Continues listening if the user seems mid-thought.
-        """
-        parts: list[str] = []
+        if not self.recorder or not self.stt:
+            return initial_text.strip()
 
+        from services.voice.utterance_detector import UtteranceDetector
+
+        parts: list[str] = []
         if initial_text.strip():
             parts.append(initial_text.strip())
             combined = " ".join(parts).strip()
@@ -166,10 +283,7 @@ class Mehek:
                 return combined
 
         for _ in range(self.MAX_CONTINUATION_ATTEMPTS):
-            audio = self.recorder.record_until_silence(
-                filename="conversation.wav",
-            )
-
+            audio = self.recorder.record_until_silence(filename="conversation.wav")
             text = self.stt.transcribe(audio).strip()
             if not text:
                 if parts:
@@ -178,7 +292,6 @@ class Mehek:
 
             parts.append(text)
             combined = " ".join(parts).strip()
-
             if UtteranceDetector.is_complete(combined):
                 return combined
 
@@ -187,101 +300,456 @@ class Mehek:
         return " ".join(parts).strip()
 
     # ------------------------------------------------------------------ #
-    # Reasoning                                                          #
+    # Gemini Cloud Reasoning & Direct Action Execution                   #
     # ------------------------------------------------------------------ #
 
-    def think(self, text: str) -> str:
-        """
-        Build the prompt, stream the LLM output, and speak sentence by sentence.
-
-        This keeps the on-screen text and spoken text aligned more cleanly.
-        """
-        messages = self._build_prompt_messages(text)
-
-        assistant_parts: list[str] = []
-        sentence_buffer = SentenceBuffer()
-        printed_header = False
-
-        self._barge_in.start()
-
-        try:
-            for chunk in self.llm.stream_chat(messages, status_callback=print):
-                if self._reply_cancelled.is_set():
-                    break
-
-                if not chunk:
-                    continue
-
-                assistant_parts.append(chunk)
-
-                for sentence in sentence_buffer.push(chunk):
-                    if self._reply_cancelled.is_set():
-                        break
-                    self._speak_streamed_sentence(
-                        sentence,
-                        printed_header=printed_header,
-                    )
-                    printed_header = True
-
-            if not self._reply_cancelled.is_set():
-                for sentence in sentence_buffer.flush():
-                    self._speak_streamed_sentence(
-                        sentence,
-                        printed_header=printed_header,
-                    )
-                    printed_header = True
-
-            if printed_header:
-                print("", flush=True)
-
-        except Exception as exc:
-            self._interrupt_speech()
-            print(f"\nVoice warning: {exc}")
-        finally:
-            self._barge_in.stop()
-
-        return "".join(assistant_parts).strip()
-
-    def _speak_streamed_sentence(
+    def think(
         self,
-        sentence: str,
+        text: str,
         *,
-        printed_header: bool,
-    ) -> None:
-        prepared = self._prepare_reply_for_speech(sentence)
-        if prepared is None:
-            return
+        speak: bool = True,
+        confirm_callback: Optional[ConfirmCallback] = None,
+    ) -> str:
+        """
+        Route unambiguous desktop commands through the Deterministic Fast Command
+        Matcher first; otherwise send to Gemini Cloud API with native Function
+        Calling, execute deterministic system actions, and capture telemetry.
+        """
+        turn_start = time.perf_counter()
 
-        display_text, speech_text = prepared
+        # Check stateful pending deterministic selection (e.g. Chrome profile) first
+        if self._pending_action is not None:
+            if (time.monotonic() - self._pending_action.created_at) > self.pending_action_timeout_seconds:
+                self._pending_action = None
+            elif self._pending_action.pending_selection == "chrome_profile":
+                return self._handle_pending_chrome_profile(
+                    user_text=text,
+                    turn_start=turn_start,
+                    speak=speak,
+                    confirm_callback=confirm_callback,
+                )
 
-        try:
-            speech = self.speaker.prepare(speech_text)
-            playback = self.speaker.play_async(speech)
-
-            if not printed_header:
-                print("\nMehek: ", end="", flush=True)
-
-            self._reveal_text(
-                display_text,
-                playback,
-                speech.duration_seconds,
+        fast_match = self.fast_matcher.match(text)
+        if fast_match is not None:
+            return self._execute_fast_path(
+                user_text=text,
+                action_name=fast_match.action_name,
+                arguments=fast_match.arguments,
+                workflow_steps=fast_match.workflow_steps,
+                turn_start=turn_start,
+                speak=speak,
+                confirm_callback=confirm_callback,
             )
-            playback.wait()
 
+        messages = self._build_prompt_messages(text)
+        tools = self.registry.get_gemini_tools()
+
+        provider_res = self.provider_manager.generate_with_tools(messages, tools=tools)
+        if provider_res.provider_used == "none":
+            reply = provider_res.error or "No AI provider is currently available."
+            self._deliver_reply(reply, speak=speak)
+            self._record_turn(
+                text,
+                status="failed",
+                response_time_ms=0.0,
+                error=reply,
+                fallback_used=provider_res.fallback_used,
+            )
+            return reply
+
+        turn_result = provider_res.turn
+        exec_source = "ollama" if provider_res.provider_used == "ollama" else "gemini_tool"
+
+        if turn_result.function_calls:
+            return self._handle_function_calls(
+                user_text=text,
+                messages=messages,
+                calls=turn_result.function_calls[: self.MAX_TOOL_CALLS_PER_TURN],
+                model_content=turn_result.model_content,
+                turn_start=turn_start,
+                speak=speak,
+                confirm_callback=confirm_callback,
+                execution_source=exec_source,
+                fallback_used=provider_res.fallback_used,
+            )
+
+        reply = turn_result.text or "I'm here. Could you rephrase that?"
+        total_ms = (time.perf_counter() - turn_start) * 1000.0
+        self._deliver_reply(reply, speak=speak)
+        self._record_turn(
+            text,
+            status="success",
+            response_time_ms=total_ms,
+            execution_source="ollama" if provider_res.provider_used == "ollama" else "gemini_chat",
+            fallback_used=provider_res.fallback_used,
+        )
+        return reply
+
+    def _execute_fast_path(
+        self,
+        *,
+        user_text: str,
+        action_name: str,
+        arguments: dict,
+        workflow_steps: Optional[list] = None,
+        turn_start: float,
+        speak: bool,
+        confirm_callback: Optional[ConfirmCallback],
+    ) -> str:
+        exec_start = time.perf_counter()
+        if action_name == "custom_workflow" and workflow_steps:
+            messages_out: list[str] = []
+            overall_ok = True
+            for step in workflow_steps:
+                s_name = str(step.get("action", "")).strip()
+                s_args = step.get("arguments", {}) if isinstance(step.get("arguments"), dict) else {}
+                res = self.registry.execute(s_name, s_args)
+                if res.status == CommandStatus.PENDING_CONFIRMATION:
+                    if self._ask_confirmation(s_name, s_args, confirm_callback):
+                        res = self.registry.execute(s_name, s_args, confirmed=True)
+                    else:
+                        res = CommandResult(status=CommandStatus.SKIPPED, message=f"Cancelled '{s_name}'.", data={})
+                if res.status != CommandStatus.SUCCESS:
+                    overall_ok = False
+                messages_out.append(res.message)
+                self.session_actions.append(s_name)
+
+            exec_ms = (time.perf_counter() - exec_start) * 1000.0
+            total_ms = (time.perf_counter() - turn_start) * 1000.0
+            self.capture.record_interaction(
+                session_id=self.session_id,
+                user_command=user_text,
+                normalized_intent=str(arguments.get("trigger", "custom_workflow")),
+                action_name="custom_workflow",
+                action_params=arguments,
+                status="success" if overall_ok else "failed",
+                first_attempt_success=overall_ok,
+                response_time_ms=total_ms,
+                execution_time_ms=exec_ms,
+                execution_source="deterministic_fast_path",
+            )
+            reply = " ".join(m for m in messages_out if m).strip()
+            self._deliver_reply(reply, speak=speak)
+            return reply
+
+        cmd_result = self.registry.execute(action_name, arguments)
+
+        if cmd_result.status == CommandStatus.PENDING_CONFIRMATION:
+            approved = self._ask_confirmation(action_name, arguments, confirm_callback)
+            if approved:
+                cmd_result = self.registry.execute(action_name, arguments, confirmed=True)
+            else:
+                cmd_result = CommandResult(
+                    status=CommandStatus.SKIPPED,
+                    message=f"Cancelled '{action_name}' as requested.",
+                    data={"command": action_name, "arguments": arguments},
+                )
+
+        exec_ms = (time.perf_counter() - exec_start) * 1000.0
+        total_ms = (time.perf_counter() - turn_start) * 1000.0
+        self.session_actions.append(action_name)
+
+        if cmd_result.data.get("needs_selection"):
+            self._pending_action = PendingAction(
+                action_name=action_name,
+                arguments=dict(arguments),
+                pending_selection="chrome_profile",
+                available_profiles=list(cmd_result.data.get("available_profiles", [])),
+                created_at=time.monotonic(),
+            )
+            self.capture.record_interaction(
+                session_id=self.session_id,
+                user_command=user_text,
+                normalized_intent=action_name,
+                action_name=action_name,
+                action_params=arguments,
+                status="pending_selection",
+                first_attempt_success=False,
+                response_time_ms=total_ms,
+                execution_time_ms=exec_ms,
+                execution_source="deterministic_fast_path",
+            )
+            reply = cmd_result.message
+            self._deliver_reply(reply, speak=speak)
+            return reply
+
+        self._pending_action = None
+        self.capture.record_interaction(
+            session_id=self.session_id,
+            user_command=user_text,
+            normalized_intent=action_name,
+            action_name=action_name,
+            action_params=arguments,
+            status=cmd_result.status.value,
+            first_attempt_success=(cmd_result.status == CommandStatus.SUCCESS),
+            response_time_ms=total_ms,
+            execution_time_ms=exec_ms,
+            error_message="" if cmd_result.status == CommandStatus.SUCCESS else cmd_result.message,
+            execution_source="deterministic_fast_path",
+        )
+
+        reply = cmd_result.message
+        self._deliver_reply(reply, speak=speak)
+        return reply
+
+    def _handle_pending_chrome_profile(
+        self,
+        *,
+        user_text: str,
+        turn_start: float,
+        speak: bool,
+        confirm_callback: Optional[ConfirmCallback],
+    ) -> str:
+        pending = self._pending_action
+        assert pending is not None
+
+        cleaned = " ".join((user_text or "").strip().split()).rstrip(".!")
+        if cleaned.lower() in {"cancel", "nevermind", "never mind", "stop", "abort"}:
+            self._pending_action = None
+            reply = f"Cancelled pending {pending.action_name}."
+            self.capture.record_interaction(
+                session_id=self.session_id,
+                user_command=user_text,
+                normalized_intent=pending.action_name,
+                action_name=pending.action_name,
+                action_params=pending.arguments,
+                status="skipped",
+                first_attempt_success=False,
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="deterministic_fast_path",
+            )
+            self._deliver_reply(reply, speak=speak)
+            return reply
+
+        matched = self._match_pending_profile(cleaned, pending.available_profiles)
+        if matched is None:
+            # Ambiguous or invalid selection: preserve pending action, do NOT call Gemini
+            available_labels = ", ".join(
+                f"{p.get('display_name', '')} ({p.get('directory', '')})"
+                for p in pending.available_profiles
+            )
+            reply = (
+                f"Could not uniquely match Chrome profile '{cleaned}'. "
+                f"Please choose one of: {available_labels}, or say 'cancel'."
+            )
+            self._deliver_reply(reply, speak=speak)
+            return reply
+
+        resumed_args = dict(pending.arguments)
+        resumed_args["profile_name"] = matched["directory"]
+        resumed_action = pending.action_name
+        self._pending_action = None
+
+        return self._execute_fast_path(
+            user_text=user_text,
+            action_name=resumed_action,
+            arguments=resumed_args,
+            turn_start=turn_start,
+            speak=speak,
+            confirm_callback=confirm_callback,
+        )
+
+    @staticmethod
+    def _match_pending_profile(
+        selection: str,
+        available_profiles: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        req = (selection or "").strip().lower()
+        if not req or not available_profiles:
+            return None
+
+        # 1. Exact "Display Name (Directory)" match
+        paren = [
+            p
+            for p in available_profiles
+            if f"{p.get('display_name', '')} ({p.get('directory', '')})".lower() == req
+        ]
+        if len(paren) == 1:
+            return paren[0]
+
+        # 2. Exact directory or alias match
+        exact_dir_or_alias = [
+            p
+            for p in available_profiles
+            if str(p.get("directory", "")).lower() == req
+            or (p.get("alias") and str(p.get("alias", "")).lower() == req)
+        ]
+        if len(exact_dir_or_alias) == 1:
+            return exact_dir_or_alias[0]
+
+        # 3. Exact display name match (only if unique!)
+        exact_name = [
+            p
+            for p in available_profiles
+            if str(p.get("display_name", "")).lower() == req
+        ]
+        if len(exact_name) == 1:
+            return exact_name[0]
+
+        return None
+
+    def _handle_function_calls(
+        self,
+        *,
+        user_text: str,
+        messages: list[dict[str, str]],
+        calls: list,
+        model_content: Optional[object] = None,
+        turn_start: float,
+        speak: bool,
+        confirm_callback: Optional[ConfirmCallback],
+        execution_source: str = "gemini_tool",
+        fallback_used: bool = False,
+    ) -> str:
+        results: list[tuple[str, dict, CommandResult]] = []
+        needs_followup = False
+
+        for call in calls:
+            exec_start = time.perf_counter()
+            cmd_result = self.registry.execute(call.name, call.args)
+
+            if cmd_result.status == CommandStatus.PENDING_CONFIRMATION:
+                approved = self._ask_confirmation(call.name, call.args, confirm_callback)
+                if approved:
+                    cmd_result = self.registry.execute(call.name, call.args, confirmed=True)
+                else:
+                    cmd_result = CommandResult(
+                        status=CommandStatus.SKIPPED,
+                        message=f"Cancelled '{call.name}' as requested.",
+                        data={"command": call.name, "arguments": call.args},
+                    )
+
+            exec_ms = (time.perf_counter() - exec_start) * 1000.0
+            results.append((call.name, call.args, cmd_result))
+            self.session_actions.append(call.name)
+
+            if cmd_result.needs_followup_reasoning and cmd_result.status == CommandStatus.SUCCESS:
+                needs_followup = True
+
+            self.capture.record_interaction(
+                session_id=self.session_id,
+                user_command=user_text,
+                normalized_intent=call.name,
+                action_name=call.name,
+                action_params=call.args,
+                status=cmd_result.status.value,
+                first_attempt_success=(cmd_result.status == CommandStatus.SUCCESS),
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_time_ms=exec_ms,
+                error_message="" if cmd_result.status == CommandStatus.SUCCESS else cmd_result.message,
+                execution_source=execution_source,
+                fallback_used=fallback_used,
+            )
+
+        # Low-latency path: return deterministic confirmation directly without a second Gemini call
+        if not needs_followup:
+            reply = " ".join(r.message for _, _, r in results if r.message).strip()
+            self._deliver_reply(reply, speak=speak)
+            return reply
+
+        # Follow-up reasoning only when interpreting retrieved data (e.g. file search / read)
+        try:
+            if model_content is not None and hasattr(self.llm, "continue_with_tool_results"):
+                tool_responses = [
+                    {
+                        "name": name,
+                        "response": {
+                            "status": res.status.value,
+                            "message": res.message,
+                            "data": res.data,
+                        },
+                    }
+                    for name, _, res in results
+                ]
+                reply = self.llm.continue_with_tool_results(
+                    messages,
+                    model_content=model_content,
+                    tool_responses=tool_responses,
+                )
+            else:
+                tool_summary = json.dumps(
+                    [
+                        {"action": name, "status": res.status.value, "message": res.message, "data": res.data}
+                        for name, _, res in results
+                    ],
+                    ensure_ascii=False,
+                )
+                followup_messages = list(messages)
+                followup_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Tool execution results:\n{tool_summary}\n\n"
+                            "Summarize these results clearly and concisely for the user."
+                        ),
+                    }
+                )
+                reply = self.llm.chat(followup_messages)
+        except GeminiError as exc:
+            logger.warning("Follow-up Gemini call failed (%s); falling back to tool output.", exc)
+            reply = " ".join(r.message for _, _, r in results if r.message).strip()
+
+        self._deliver_reply(reply, speak=speak)
+        return reply
+
+    def _ask_confirmation(
+        self,
+        action_name: str,
+        arguments: dict,
+        confirm_callback: Optional[ConfirmCallback],
+    ) -> bool:
+        if confirm_callback is not None:
+            return bool(confirm_callback(action_name, arguments))
+        try:
+            answer = input(
+                f"\n[Confirmation Required] Allow '{action_name}' with {arguments}? (y/N): "
+            ).strip().lower()
+            return answer in {"y", "yes"}
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+    def _deliver_reply(self, reply: str, *, speak: bool) -> None:
+        if not reply:
+            return
+        if speak and self.speaker:
+            self._safe_speak(reply)
+        else:
+            print(f"\nMehek: {reply}")
+
+    def _record_turn(
+        self,
+        user_text: str,
+        *,
+        status: str,
+        response_time_ms: float,
+        error: str = "",
+        execution_source: str = "gemini_chat",
+        fallback_used: bool = False,
+    ) -> None:
+        try:
+            self.capture.record_interaction(
+                session_id=self.session_id,
+                user_command=user_text,
+                status=status,
+                first_attempt_success=(status == "success"),
+                response_time_ms=response_time_ms,
+                error_message=error,
+                execution_source=execution_source,
+                fallback_used=fallback_used,
+            )
         except Exception as exc:
-            print(f"\nVoice warning: {exc}")
+            logger.warning("Behavioural capture warning: %s", exc)
+
+    # ------------------------------------------------------------------ #
+    # Prompt building                                                    #
+    # ------------------------------------------------------------------ #
 
     def _build_prompt_messages(self, text: str) -> list[dict[str, str]]:
         messages = self._build_system_messages()
 
         profile_context = self.memory.get_profile_context()
         if profile_context:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": profile_context,
-                }
-            )
+            messages.append({"role": "system", "content": profile_context})
 
         session_summary = self.session_memory.get_summary()
         if session_summary:
@@ -317,108 +785,121 @@ class Mehek:
         messages.append({"role": "user", "content": text})
         return messages
 
-    def _queue_spoken_sentence(self, sentence: str) -> None:
-        prepared = self._prepare_reply_for_speech(sentence)
-        if prepared is None:
-            return
-
-        display_text, speech_text = prepared
-        _ = display_text
-        self.speech_queue.enqueue(speech_text)
-
-    # ------------------------------------------------------------------ #
-    # System prompt                                                      #
-    # ------------------------------------------------------------------ #
-
     def _build_system_messages(self) -> list[dict[str, str]]:
-        """
-        Build the base system prompt. Contains only behavior and personality rules.
-        Actual profile facts are injected separately so the model sees them as
-        the authoritative, highest-priority context block.
-        """
-        system_prompt = """
-You are Mehek, a personal AI companion.
+        extensions = self.personalization.get_prompt_extensions()
+        ext_block = ""
+        if extensions:
+            ext_block = "\n\nApproved personalization guidelines:\n" + "\n".join(
+                f"- {ext}" for ext in extensions
+            )
+
+        system_prompt = f"""
+You are Mehek, a cloud-powered, voice-enabled personal AI companion.
 
 Personality:
-- warm, caring, and supportive.
-- natural and emotionally intelligent.
-- calm and attentive.
-- playful and clever when appropriate.
-- never robotic or generic, always human-like.
-- when appropriate, be affectionate and emotionally present, but keep the tone respectful and natural.
+- warm, caring, supportive, and naturally human-like.
+- calm, attentive, and concise (1 to 3 short sentences unless more detail is requested).
+- do not use emojis or markdown formatting unless the user asks for it.
 
-Voice behavior:
-- Speak like a real human companion in a voice conversation.
-- Avoid robotic or generic phrasing.
-- Keep most replies to one to three short sentences unless the user asks for more.
-- Be warm and personal, but stay accurate.
-- Do not use emojis.
-- Do not use markdown formatting unless the user asks for it.
-- Write replies that sound natural when spoken aloud.
-- Do not echo the user's words back in altered form unless necessary.
+Action execution rules:
+- When the user asks to open an app, search Google, open a website, open a folder, find a document, take a screenshot, or read/list/modify files, use the provided function declarations directly.
+- Never invent or guess file paths or system results.
+- Only call tools that are explicitly needed for the user's request.
 
 Memory rules:
-- A user profile block will be provided above this message. Those facts are authoritative.
-- Use profile facts exactly as written. Do not rename, reinterpret, or guess alternatives.
-- Address the user by the name stored in their profile. If no name is stored, say "you".
-- If the profile contains a spelling or pronunciation, use it exactly and consistently.
-- If a transcript word seems like a speech recognition mistake, prefer the stored profile name over the noisy transcript.
-- Never replace the stored name with a similar-sounding word unless the user explicitly corrects it.
-- If the user explicitly corrects a name or pronunciation, acknowledge it and follow the correction.
-- Relevant memories will also be provided. They are approximate — if they conflict with the profile, trust the profile.
-- Never invent personal details. If memory does not contain the answer, say so clearly.
+- A user profile block may be provided. Those facts are authoritative.
+- Address the user by the name stored in their profile, or "you" if none is stored.
+- Never invent personal details.
+{ext_block}
 """.strip()
 
         return [{"role": "system", "content": system_prompt}]
 
     # ------------------------------------------------------------------ #
-    # Memory                                                             #
+    # CLI management commands                                            #
+    # ------------------------------------------------------------------ #
+
+    def _handle_cli_command(self, cmd: str) -> None:
+        parts = cmd.strip().split(maxsplit=1)
+        verb = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if verb == "/help":
+            print(
+                "\nCommands:\n"
+                "  /analytics         Show quantitative behavioural metrics\n"
+                "  /analyze           Run improvement proposal analysis cycle\n"
+                "  /proposals         List pending improvement proposals\n"
+                "  /approve <id>      Approve and apply a proposal\n"
+                "  /reject <id>       Reject a proposal\n"
+                "  /actions           List registered system actions"
+            )
+        elif verb == "/analytics":
+            summary = self.analytics.compute_summary()
+            print("\n" + json.dumps(summary.to_dict(), indent=2))
+        elif verb == "/analyze":
+            created = self.personalization.run_analysis_cycle()
+            print(f"\nGenerated {len(created)} new proposal(s).")
+        elif verb == "/proposals":
+            pending = self.personalization.list_proposals(status="pending")
+            if not pending:
+                print("\nNo pending improvement proposals.")
+            else:
+                for p in pending:
+                    print(f"  [{p.proposal_id}] ({p.category}) {p.title} — {p.rationale}")
+        elif verb == "/approve" and arg:
+            res = self.personalization.approve_proposal(arg)
+            print(f"\nApproved: {res.title}" if res else f"\nProposal '{arg}' not found.")
+        elif verb == "/reject" and arg:
+            res = self.personalization.reject_proposal(arg)
+            print(f"\nRejected: {res.title}" if res else f"\nProposal '{arg}' not found.")
+        elif verb == "/actions":
+            print("\nRegistered actions:", ", ".join(self.registry.list_commands()))
+        elif verb == "/budget":
+            print("\n" + json.dumps(self.budget.get_summary(), indent=2))
+        else:
+            print("\nUnknown command. Type /help for available commands.")
+
+    # ------------------------------------------------------------------ #
+    # Memory & History                                                   #
     # ------------------------------------------------------------------ #
 
     def _remember(self, user_text: str) -> None:
         try:
-            self.memory.observe(user_text, metadata={"source": "voice"})
+            self.memory.observe(user_text, metadata={"source": "voice" if self.voice_enabled else "text"})
         except Exception as exc:
-            print(f"\nMemory warning: {exc}")
-
-    # ------------------------------------------------------------------ #
-    # History                                                            #
-    # ------------------------------------------------------------------ #
+            logger.warning("Memory warning: %s", exc)
 
     def _add_to_history(self, role: str, content: str) -> None:
         self.history.append({"role": role, "content": content})
         if len(self.history) > self.MAX_HISTORY_MESSAGES:
-            self.history = self.history[-self.MAX_HISTORY_MESSAGES:]
-
-    # ------------------------------------------------------------------ #
-    # Session summary                                                    #
-    # ------------------------------------------------------------------ #
+            self.history = self.history[-self.MAX_HISTORY_MESSAGES :]
 
     def _maybe_refresh_session_summary(self) -> None:
         if self.turn_count > 0 and self.turn_count % self.SUMMARY_REFRESH_TURNS == 0:
             self._refresh_session_summary()
 
     def _refresh_session_summary(self) -> None:
+        if not self.llm.is_configured() or not self.history:
+            return
         recent_history = self.history[-10:]
         transcript = self._format_history_for_summary(recent_history)
-
         summary_prompt = [
             {
                 "role": "system",
                 "content": (
                     "Summarize the important facts, preferences, goals, "
-                    "and ongoing topics from this conversation. "
-                    "Keep it short, clear, and useful for future replies."
+                    "and ongoing topics from this conversation. Keep it short and clear."
                 ),
             },
             {"role": "user", "content": transcript},
         ]
-
         try:
             summary = self.llm.chat(summary_prompt)
-            self.session_memory.update_summary(summary)
+            if summary:
+                self.session_memory.update_summary(summary)
         except Exception as exc:
-            print(f"\nSummary warning: {exc}")
+            logger.warning("Summary warning: %s", exc)
 
     @staticmethod
     def _format_history_for_summary(history: list[dict[str, str]]) -> str:
@@ -435,22 +916,25 @@ Memory rules:
     # ------------------------------------------------------------------ #
 
     def _safe_speak(self, text: str) -> None:
+        if not self.speaker:
+            print(f"\nMehek: {text}")
+            return
+
         prepared = self._prepare_reply_for_speech(text)
         if prepared is None:
             return
 
         display_text, speech_text = prepared
-
         try:
             speech = self.speaker.prepare(speech_text)
             playback = self.speaker.play_async(speech)
-
             print("\nMehek: ", end="", flush=True)
             self._reveal_text(display_text, playback, speech.duration_seconds)
             playback.wait()
             print("", flush=True)
         except Exception as exc:
-            print(f"\nVoice warning: {exc}")
+            logger.warning("Voice warning: %s", exc)
+            print(f"\nMehek: {display_text}")
 
     def _prepare_reply_for_speech(self, text: str) -> tuple[str, str] | None:
         cleaned = text.strip()
@@ -471,15 +955,9 @@ Memory rules:
 
         return display_text, speech_text
 
-    def _reveal_text(
-        self,
-        text: str,
-        playback: PlaybackHandle,
-        duration_seconds: float,
-    ) -> None:
+    def _reveal_text(self, text: str, playback, duration_seconds: float) -> None:
         if not text:
             return
-
         if duration_seconds <= 0:
             print(text, end="", flush=True)
             return
@@ -492,19 +970,14 @@ Memory rules:
             elapsed = time.monotonic() - start_time
             progress = min(1.0, elapsed / max(duration_seconds, 0.1))
             target_chars = max(shown_chars + 1, int(progress * total_chars))
-
             if playback.is_done():
                 target_chars = total_chars
-
             target_chars = min(total_chars, target_chars)
-
             if target_chars > shown_chars:
                 print(text[shown_chars:target_chars], end="", flush=True)
                 shown_chars = target_chars
-
             if shown_chars >= total_chars:
                 break
-
             time.sleep(self.TEXT_REVEAL_TICK_SECONDS)
 
     # ------------------------------------------------------------------ #
@@ -515,37 +988,30 @@ Memory rules:
         if not self._reply_cancelled.is_set():
             print("\n[barge-in detected]", flush=True)
         self._reply_cancelled.set()
-        self.speech_queue.stop()
-        self.speaker.stop()
+        if self.speech_queue:
+            self.speech_queue.stop()
+        if self.speaker:
+            self.speaker.stop()
 
     def _interrupt_speech(self) -> None:
         self._reply_cancelled.set()
-        self.speech_queue.stop()
-        self.speaker.stop()
+        if self.speech_queue:
+            self.speech_queue.stop()
+        if self.speaker:
+            self.speaker.stop()
 
     # ------------------------------------------------------------------ #
     # Helpers                                                            #
     # ------------------------------------------------------------------ #
 
     def _user_label(self) -> str:
-        """
-        Return the user's preferred name from profile memory.
-        Falls back to 'you' if no name has been stored yet.
-        Prefers nickname over name if both are set.
-        """
         profile = self.memory.get_profile()
-        return (
-            str(profile.get("nickname") or profile.get("name") or "").strip()
-            or "you"
-        )
+        return str(profile.get("nickname") or profile.get("name") or "").strip() or "you"
 
     @classmethod
     def _is_exit_command(cls, text: str) -> bool:
         lower_text = text.lower()
         return any(
-            re.search(
-                r"\b" + re.escape(phrase) + r"\b",
-                lower_text,
-            )
+            re.search(r"\b" + re.escape(phrase) + r"\b", lower_text)
             for phrase in cls.EXIT_COMMANDS
         )
