@@ -49,19 +49,25 @@ def test_gemini_model_default_and_env_override(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_orchestrator_handles_missing_key_and_offline_gracefully(tmp_path: Path) -> None:
+    from services.ai.groq_provider import GroqProvider
+
     capture = BehaviouralCaptureEngine(tmp_path / "b.db")
     personalization = PersonalizationEngine(tmp_path / "p", capture=capture)
+
+    groq_disabled = MagicMock(spec=GroqProvider)
+    groq_disabled.is_available.return_value = False
 
     # Missing key
     llm_missing = LLMClient(LLMConfig(api_key=""))
     mehek = Mehek(
         voice_enabled=False,
         llm=llm_missing,
+        groq=groq_disabled,
         capture=capture,
         personalization=personalization,
     )
     reply = mehek.think("Hello", speak=False)
-    assert "GEMINI_API_KEY" in reply
+    assert "temporarily unavailable" in reply.lower()
 
     # Offline / connection error
     llm_offline = MagicMock(spec=LLMClient)
@@ -72,11 +78,12 @@ def test_orchestrator_handles_missing_key_and_offline_gracefully(tmp_path: Path)
     mehek_offline = Mehek(
         voice_enabled=False,
         llm=llm_offline,
+        groq=groq_disabled,
         capture=capture,
         personalization=personalization,
     )
     offline_reply = mehek_offline.think("Hello", speak=False)
-    assert "internet connection" in offline_reply.lower()
+    assert "temporarily unavailable" in offline_reply.lower()
 
 
 def test_command_registry_validation_and_confirmation(tmp_path: Path) -> None:

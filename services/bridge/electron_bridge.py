@@ -24,9 +24,9 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-# Preserve raw stdout exclusively for JSON Lines IPC; redirect any accidental
-# print() calls to stderr so stdout is never corrupted.
-_RAW_STDOUT = sys.stdout
+# Preserve immutable original stdout exclusively for JSON Lines IPC; redirect
+# any accidental print() calls to stderr so stdout is never corrupted.
+_RAW_STDOUT = sys.__stdout__ or sys.stdout
 sys.stdout = sys.stderr
 
 
@@ -68,16 +68,18 @@ _fmt = _RedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
 _stderr_handler = logging.StreamHandler(sys.stderr)
 _stderr_handler.setFormatter(_fmt)
-_file_handler = logging.FileHandler(_BRIDGE_LOG, encoding="utf-8")
-_file_handler.setFormatter(_fmt)
-_err_handler = logging.FileHandler(_ERROR_LOG, encoding="utf-8")
-_err_handler.setLevel(logging.ERROR)
-_err_handler.setFormatter(_fmt)
-
 _root_logger.handlers.clear()
 _root_logger.addHandler(_stderr_handler)
-_root_logger.addHandler(_file_handler)
-_root_logger.addHandler(_err_handler)
+try:
+    _file_handler = logging.FileHandler(_BRIDGE_LOG, encoding="utf-8")
+    _file_handler.setFormatter(_fmt)
+    _err_handler = logging.FileHandler(_ERROR_LOG, encoding="utf-8")
+    _err_handler.setLevel(logging.ERROR)
+    _err_handler.setFormatter(_fmt)
+    _root_logger.addHandler(_file_handler)
+    _root_logger.addHandler(_err_handler)
+except OSError:
+    pass
 
 logger = logging.getLogger("mehek.bridge")
 
@@ -110,7 +112,10 @@ class ElectronBridge:
 
         self.tts = tts or OfflineTTSManager()
         self.wizard = wizard or VoiceSetupWizard(self.tts)
-        self.mehek = orchestrator or Mehek(voice_enabled=False)
+        self.mehek = orchestrator or Mehek(
+            voice_enabled=False,
+            on_provider_status=self._emit_provider_status,
+        )
 
         self._stt: Optional[SpeechToText] = None
         self._stt_lock = threading.Lock()
@@ -148,6 +153,16 @@ class ElectronBridge:
         if detail:
             payload["detail"] = detail
         self.emit(payload)
+
+    def _emit_provider_status(self, provider: str, state: str, message: str) -> None:
+        self.emit(
+            {
+                "type": "provider_status",
+                "provider": provider,
+                "state": state,
+                "message": message,
+            }
+        )
 
     # ------------------------------------------------------------------ #
     # Command Dispatch                                                   #

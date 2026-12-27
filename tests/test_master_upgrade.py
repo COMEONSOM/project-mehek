@@ -150,7 +150,13 @@ def test_zero_cost_budget_and_local_fallback_provider(tmp_path: Path) -> None:
         model="qwen3:8b",
     )
 
+    from services.ai.groq_provider import GroqProvider
+
+    groq_disabled = MagicMock(spec=GroqProvider)
+    groq_disabled.is_available.return_value = False
+
     mgr = AIProviderManager(
+        groq=groq_disabled,
         primary=GeminiProvider(primary_llm),
         fallback=fallback,
         budget=budget,

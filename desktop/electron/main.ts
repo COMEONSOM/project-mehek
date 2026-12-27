@@ -150,11 +150,12 @@ function startPythonBridge(): void {
   }
 
   try {
-    pythonProc = spawn(pythonExe, ["-u", "-m", "services.bridge.electron_bridge"], {
+    const spawned = spawn(pythonExe, ["-u", "-m", "services.bridge.electron_bridge"], {
       cwd: backendRoot,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
+    pythonProc = spawned;
   } catch (err) {
     const msg = `Failed to spawn Python backend: ${String(err)}`;
     logError(msg);
@@ -162,25 +163,29 @@ function startPythonBridge(): void {
     return;
   }
 
-  logInfo(`Spawned Python backend PID=${pythonProc.pid ?? "unknown"}`);
+  const proc = pythonProc;
+  logInfo(`Spawned Python backend PID=${proc.pid ?? "unknown"}`);
   sendEventToRenderer({ type: "backend_status", status: "starting" });
 
   startupTimer = setTimeout(() => {
+    if (proc !== pythonProc) return;
     if (!backendReady) {
-      const msg = `Backend startup timed out after 25s. Check logs at ${logDir}`;
+      const msg = `Backend startup timed out after 60s. Check logs at ${logDir}`;
       logError(msg);
       sendEventToRenderer({ type: "backend_status", status: "error", message: msg });
     }
-  }, 25000);
+  }, 60000);
 
-  pythonProc.on("error", (err) => {
+  proc.on("error", (err) => {
+    if (proc !== pythonProc) return;
     clearStartupTimer();
     const msg = `Python process error: ${err.message}`;
     logError(msg);
     sendEventToRenderer({ type: "backend_status", status: "error", message: msg });
   });
 
-  pythonProc.stdout.on("data", (chunk: Buffer) => {
+  proc.stdout.on("data", (chunk: Buffer) => {
+    if (proc !== pythonProc) return;
     stdoutBuffer += chunk.toString("utf-8");
     const lines = stdoutBuffer.split(/\r?\n/);
     stdoutBuffer = lines.pop() ?? "";
@@ -203,14 +208,16 @@ function startPythonBridge(): void {
     }
   });
 
-  pythonProc.stderr.on("data", (chunk: Buffer) => {
+  proc.stderr.on("data", (chunk: Buffer) => {
+    if (proc !== pythonProc) return;
     const msg = chunk.toString("utf-8").trim();
     if (msg) {
       writeLog("python-bridge.log", `[STDERR] ${msg}`);
     }
   });
 
-  pythonProc.on("exit", (code) => {
+  proc.on("exit", (code) => {
+    if (proc !== pythonProc) return;
     clearStartupTimer();
     backendReady = false;
     const msg = `Python backend exited (code ${code ?? -1}).`;

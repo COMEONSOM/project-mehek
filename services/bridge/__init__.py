@@ -1,3 +1,1 @@
-from services.bridge.electron_bridge import ElectronBridge
-
-__all__ = ["ElectronBridge"]
+# Bridge package for Electron <-> Python JSON Lines IPC.

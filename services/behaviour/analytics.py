@@ -153,14 +153,17 @@ class BehaviouralAnalytics:
 
         source_counter: Counter[str] = Counter()
         fast_rows: List[Dict[str, Any]] = []
+        groq_rows: List[Dict[str, Any]] = []
         gemini_tool_rows: List[Dict[str, Any]] = []
 
         for row in interactions:
-            src = str(row.get("execution_source") or "gemini_chat")
+            src = str(row.get("execution_source") or "gemini")
             source_counter[src] += 1
-            if src == "deterministic_fast_path":
+            if src in {"oblique_ai", "deterministic_fast_path"}:
                 fast_rows.append(row)
-            elif src == "gemini_tool":
+            elif src == "groq":
+                groq_rows.append(row)
+            elif src in {"gemini", "gemini_tool", "gemini_chat"}:
                 gemini_tool_rows.append(row)
 
         fast_path_rate = round(len(fast_rows) / total, 4)

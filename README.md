@@ -154,7 +154,7 @@ Installer output: `desktop/release/Only Mehek Setup.exe`
 
 ### Official Branding Assets
 
-- Original permanent source icon (never overwrite or modify): `desktop/assets/branding/mehek-symbol.png`
+- Original permanent source icon (never overwrite or modify): `desktop/assets/branding/only-mehek-original.png`
 - Generated Windows & UI variants (`mehek-icon.ico`, `mehek-icon-512.png`, `mehek-icon-256.png`, `mehek-icon-128.png`, `mehek-icon-64.png`, `mehek-icon-32.png`) are stored alongside it in `desktop/assets/branding/` and referenced by Electron, `electron-builder`, and the React UI.
 
 ### Run Automated Tests

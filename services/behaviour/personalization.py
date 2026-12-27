@@ -213,6 +213,33 @@ class PersonalizationEngine:
         self._write_json(self.proposals_path, {"proposals": all_proposals})
         return proposal
 
+    def propose_learned_alias(
+        self,
+        *,
+        alias_phrase: str,
+        target_entity: str,
+        observations: int,
+    ) -> ImprovementProposal:
+        """Create an approval-gated proposal to add a consistently used typo/alias."""
+        clean_alias = " ".join((alias_phrase or "").strip().lower().split())
+        proposal = ImprovementProposal(
+            proposal_id=uuid.uuid4().hex[:10],
+            category="alias",
+            title=f"Learn alias '{clean_alias}' -> {target_entity}",
+            description=f"Add '{clean_alias}' as a permanent alias for '{target_entity}'.",
+            rationale=f"Resolved consistently to '{target_entity}' across {observations} interactions.",
+            payload={"alias": clean_alias, "entity": target_entity, "intent": target_entity},
+            status="pending",
+            auto_applicable=False,
+            created_at=self._now_iso(),
+        )
+        existing = self.list_proposals()
+        if any(p.title == proposal.title and p.status in {"pending", "approved"} for p in existing):
+            return next(p for p in existing if p.title == proposal.title)
+        all_proposals = [p.to_dict() for p in existing] + [proposal.to_dict()]
+        self._write_json(self.proposals_path, {"proposals": all_proposals})
+        return proposal
+
     def list_proposals(self, *, status: Optional[str] = None) -> List[ImprovementProposal]:
         data = self._read_json(self.proposals_path, {"proposals": []})
         items = [ImprovementProposal(**p) for p in data.get("proposals", [])]

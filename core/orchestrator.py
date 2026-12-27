@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from configs.settings import settings
 from services.ai.budget import UsageBudgetTracker
+from services.ai.groq_provider import GroqError, GroqProvider
 from services.ai.llm import (
     GeminiConfigError,
     GeminiConnectionError,
@@ -18,7 +19,7 @@ from services.ai.llm import (
     LLMClient,
     get_default_client,
 )
-from services.ai.provider import AIProviderManager, GeminiProvider, LocalAIProvider
+from services.ai.provider import AIProviderManager, GeminiProvider, ProviderStatusCallback
 from services.automation.commands import CommandRegistry, CommandResult, CommandStatus, build_default_registry
 from services.automation.fast_commands import FastCommandMatcher
 from services.behaviour.analytics import BehaviouralAnalytics
@@ -26,6 +27,7 @@ from services.behaviour.capture import BehaviouralCaptureEngine
 from services.behaviour.personalization import PersonalizationEngine
 from services.memory.memory_manager import MemoryManager
 from services.memory.session_memory import SessionMemory
+from services.nlu.engine import CommandUnderstandingEngine, StructuredIntent
 from services.voice.speech_formatter import SpeechFormatter
 
 logger = logging.getLogger(__name__)
@@ -76,10 +78,13 @@ class Mehek:
         *,
         voice_enabled: Optional[bool] = None,
         llm: Optional[LLMClient] = None,
+        groq: Optional[GroqProvider] = None,
         provider_manager: Optional[AIProviderManager] = None,
         budget: Optional[UsageBudgetTracker] = None,
+        on_provider_status: ProviderStatusCallback = None,
         registry: Optional[CommandRegistry] = None,
         fast_matcher: Optional[FastCommandMatcher] = None,
+        nlu: Optional[CommandUnderstandingEngine] = None,
         memory: Optional[MemoryManager] = None,
         session_memory: Optional[SessionMemory] = None,
         capture: Optional[BehaviouralCaptureEngine] = None,
@@ -90,10 +95,12 @@ class Mehek:
 
         self.session_id = uuid.uuid4().hex[:12]
         self.llm = llm or get_default_client()
+        self.groq = groq or GroqProvider()
         self.budget = budget or UsageBudgetTracker()
+        self.on_provider_status = on_provider_status
         self.provider_manager = provider_manager or AIProviderManager(
+            groq=self.groq,
             primary=GeminiProvider(self.llm),
-            fallback=LocalAIProvider(),
             budget=self.budget,
         )
         self.registry = registry or build_default_registry()
@@ -110,6 +117,7 @@ class Mehek:
             custom_aliases=self.personalization.get_aliases(),
             custom_workflows=self.personalization.get_workflows(),
         )
+        self.nlu = nlu or CommandUnderstandingEngine()
 
         self.formatter = SpeechFormatter()
         self._reply_cancelled = Event()
@@ -303,35 +311,62 @@ class Mehek:
     # Gemini Cloud Reasoning & Direct Action Execution                   #
     # ------------------------------------------------------------------ #
 
+    def _emit_provider_status(
+        self,
+        callback: ProviderStatusCallback,
+        provider: str,
+        state: str,
+        message: str,
+    ) -> None:
+        cb = callback or self.on_provider_status
+        if cb:
+            cb(provider, state, message)
+
     def think(
         self,
         text: str,
         *,
         speak: bool = True,
         confirm_callback: Optional[ConfirmCallback] = None,
+        provider_status_callback: ProviderStatusCallback = None,
     ) -> str:
         """
-        Route unambiguous desktop commands through the Deterministic Fast Command
-        Matcher first; otherwise send to Gemini Cloud API with native Function
-        Calling, execute deterministic system actions, and capture telemetry.
+        Execute strictly in priority order:
+        1. Oblique AI (deterministic + fuzzy + contextual)
+        2. Groq Cloud API
+        3. Google Gemini Cloud API
         """
         turn_start = time.perf_counter()
+        self._emit_provider_status(
+            provider_status_callback,
+            "oblique_ai",
+            "running",
+            "Oblique AI is running",
+        )
 
         # Check stateful pending deterministic selection (e.g. Chrome profile) first
         if self._pending_action is not None:
             if (time.monotonic() - self._pending_action.created_at) > self.pending_action_timeout_seconds:
                 self._pending_action = None
             elif self._pending_action.pending_selection == "chrome_profile":
-                return self._handle_pending_chrome_profile(
+                reply = self._handle_pending_chrome_profile(
                     user_text=text,
                     turn_start=turn_start,
                     speak=speak,
                     confirm_callback=confirm_callback,
                 )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI completed the request.",
+                )
+                return reply
 
         fast_match = self.fast_matcher.match(text)
         if fast_match is not None:
-            return self._execute_fast_path(
+            self._update_nlu_context_from_fast_match(fast_match.action_name, fast_match.arguments)
+            reply = self._execute_fast_path(
                 user_text=text,
                 action_name=fast_match.action_name,
                 arguments=fast_match.arguments,
@@ -340,28 +375,88 @@ class Mehek:
                 speak=speak,
                 confirm_callback=confirm_callback,
             )
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI completed the request.",
+            )
+            return reply
+
+        # Level 1b: Oblique AI Fuzzy / Contextual Command Understanding Engine
+        nlu_res = self.nlu.parse(text)
+        if nlu_res.decision == "clarify":
+            self._deliver_reply(nlu_res.clarification_message, speak=speak)
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI completed the request.",
+            )
+            return nlu_res.clarification_message
+        if nlu_res.decision == "execute" and nlu_res.intent is not None:
+            mapped_action, mapped_args = self._intent_to_command(nlu_res.intent)
+            if mapped_action and self.registry.has(mapped_action):
+                self.nlu.context_manager.update(
+                    action=nlu_res.intent.action,
+                    target=nlu_res.intent.target,
+                    target_category=nlu_res.intent.target_category,
+                    browser=nlu_res.intent.browser,
+                    search_provider=nlu_res.intent.search_provider,
+                    profile=nlu_res.intent.profile,
+                    folder=nlu_res.intent.folder,
+                    parameters=mapped_args,
+                )
+                reply = self._execute_fast_path(
+                    user_text=text,
+                    action_name=mapped_action,
+                    arguments=mapped_args,
+                    turn_start=turn_start,
+                    speak=speak,
+                    confirm_callback=confirm_callback,
+                    matched_entity=nlu_res.matched_entity,
+                    matched_alias=nlu_res.matched_alias,
+                    similarity_score=nlu_res.confidence,
+                    context_used=nlu_res.context_used,
+                )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI completed the request.",
+                )
+                return reply
 
         messages = self._build_prompt_messages(text)
         tools = self.registry.get_gemini_tools()
 
-        provider_res = self.provider_manager.generate_with_tools(messages, tools=tools)
+        cb = provider_status_callback or self.on_provider_status
+        provider_res = self.provider_manager.generate_with_tools(
+            messages,
+            tools=tools,
+            status_callback=cb,
+        )
         if provider_res.provider_used == "none":
-            reply = provider_res.error or "No AI provider is currently available."
+            reply = provider_res.user_error or (
+                "Cloud AI services are temporarily unavailable. "
+                "Please try again later. Your command was not executed."
+            )
             self._deliver_reply(reply, speak=speak)
             self._record_turn(
                 text,
                 status="failed",
-                response_time_ms=0.0,
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
                 error=reply,
+                execution_source="none",
                 fallback_used=provider_res.fallback_used,
             )
             return reply
 
         turn_result = provider_res.turn
-        exec_source = "ollama" if provider_res.provider_used == "ollama" else "gemini_tool"
+        exec_source = provider_res.provider_used  # "groq" | "gemini"
 
         if turn_result.function_calls:
-            return self._handle_function_calls(
+            reply = self._handle_function_calls(
                 user_text=text,
                 messages=messages,
                 calls=turn_result.function_calls[: self.MAX_TOOL_CALLS_PER_TURN],
@@ -372,6 +467,13 @@ class Mehek:
                 execution_source=exec_source,
                 fallback_used=provider_res.fallback_used,
             )
+            self._emit_provider_status(
+                provider_status_callback,
+                exec_source,
+                "completed",
+                f"{exec_source.capitalize()} completed the request.",
+            )
+            return reply
 
         reply = turn_result.text or "I'm here. Could you rephrase that?"
         total_ms = (time.perf_counter() - turn_start) * 1000.0
@@ -380,8 +482,14 @@ class Mehek:
             text,
             status="success",
             response_time_ms=total_ms,
-            execution_source="ollama" if provider_res.provider_used == "ollama" else "gemini_chat",
+            execution_source=exec_source,
             fallback_used=provider_res.fallback_used,
+        )
+        self._emit_provider_status(
+            provider_status_callback,
+            exec_source,
+            "completed",
+            f"{exec_source.capitalize()} completed the request.",
         )
         return reply
 
@@ -395,6 +503,10 @@ class Mehek:
         turn_start: float,
         speak: bool,
         confirm_callback: Optional[ConfirmCallback],
+        matched_entity: str = "",
+        matched_alias: str = "",
+        similarity_score: float = 1.0,
+        context_used: bool = False,
     ) -> str:
         exec_start = time.perf_counter()
         if action_name == "custom_workflow" and workflow_steps:
@@ -485,12 +597,95 @@ class Mehek:
             response_time_ms=total_ms,
             execution_time_ms=exec_ms,
             error_message="" if cmd_result.status == CommandStatus.SUCCESS else cmd_result.message,
-            execution_source="deterministic_fast_path",
+            execution_source="oblique_ai",
+            matched_entity=matched_entity,
+            matched_alias=matched_alias,
+            similarity_score=similarity_score,
+            context_used=context_used,
         )
 
         reply = cmd_result.message
         self._deliver_reply(reply, speak=speak)
         return reply
+
+    def _update_nlu_context_from_fast_match(self, action_name: str, arguments: Dict[str, Any]) -> None:
+        if action_name == "open_website":
+            raw_target = str(arguments.get("url", ""))
+            canonical = raw_target
+            for ent in self.nlu.registry.list_entities():
+                if ent.official_url and ent.official_url.rstrip("/") == raw_target.rstrip("/"):
+                    canonical = ent.entity_id
+                    break
+            self.nlu.context_manager.update(
+                action="open",
+                target=canonical,
+                target_category="website",
+                browser=arguments.get("browser"),
+                profile=arguments.get("profile_name"),
+            )
+        elif action_name in {"search_google", "search_youtube", "search_web"}:
+            provider = (
+                "google"
+                if action_name == "search_google"
+                else ("youtube" if action_name == "search_youtube" else str(arguments.get("search_provider", "google")))
+            )
+            self.nlu.context_manager.update(
+                action="search",
+                target=str(arguments.get("query", "")),
+                target_category="query",
+                browser=arguments.get("browser"),
+                search_provider=provider,
+                profile=arguments.get("profile_name"),
+            )
+        elif action_name in {"search_pdfs", "search_documents"}:
+            self.nlu.context_manager.update(
+                action=action_name,
+                target=str(arguments.get("query", "")),
+                target_category="pdf" if action_name == "search_pdfs" else "document",
+                folder=arguments.get("folder"),
+                parameters=arguments,
+            )
+
+    def _intent_to_command(self, intent: StructuredIntent) -> tuple[str, Dict[str, Any]]:
+        if intent.action in {"search_pdfs", "search_documents"}:
+            args = dict(intent.parameters)
+            if intent.folder:
+                args["folder"] = intent.folder
+            return intent.action, args
+
+        if intent.action == "search" or intent.search_provider:
+            query = intent.target
+            ent = self.nlu.registry.get(intent.target)
+            if ent is not None and ent.category == "website":
+                query = ent.entity_id
+            args = {
+                "query": query,
+                "search_provider": intent.search_provider or "google",
+            }
+            if intent.browser:
+                args["browser"] = intent.browser
+            if intent.profile:
+                args["profile_name"] = intent.profile
+            return "search_web", args
+
+        ent = self.nlu.registry.get(intent.target)
+        if ent is not None:
+            if ent.category == "website":
+                args = {"url": ent.official_url or ent.entity_id}
+                if intent.browser:
+                    args["browser"] = intent.browser
+                if intent.profile:
+                    args["profile_name"] = intent.profile
+                return "open_website", args
+            if ent.category == "browser" and ent.entity_id == "chrome":
+                args = {"profile_name": intent.profile} if intent.profile else {}
+                return "open_chrome", args
+            if ent.category in {"browser", "application"}:
+                return "launch_application", {"app_name": ent.entity_id}
+            if ent.category == "folder":
+                return "open_folder", {"folder": ent.entity_id}
+
+        return "", {}
 
     def _handle_pending_chrome_profile(
         self,
@@ -649,18 +844,25 @@ class Mehek:
 
         # Follow-up reasoning only when interpreting retrieved data (e.g. file search / read)
         try:
-            if model_content is not None and hasattr(self.llm, "continue_with_tool_results"):
-                tool_responses = [
-                    {
-                        "name": name,
-                        "response": {
-                            "status": res.status.value,
-                            "message": res.message,
-                            "data": res.data,
-                        },
-                    }
-                    for name, _, res in results
-                ]
+            tool_responses = [
+                {
+                    "name": name,
+                    "call_id": getattr(calls[idx], "call_id", None) if idx < len(calls) else None,
+                    "response": {
+                        "status": res.status.value,
+                        "message": res.message,
+                        "data": res.data,
+                    },
+                }
+                for idx, (name, _, res) in enumerate(results)
+            ]
+            if execution_source == "groq" and model_content is not None and hasattr(self.groq, "continue_with_tool_results"):
+                reply = self.groq.continue_with_tool_results(
+                    messages,
+                    model_content=model_content,
+                    tool_responses=tool_responses,
+                )
+            elif model_content is not None and hasattr(self.llm, "continue_with_tool_results"):
                 reply = self.llm.continue_with_tool_results(
                     messages,
                     model_content=model_content,
@@ -685,8 +887,8 @@ class Mehek:
                     }
                 )
                 reply = self.llm.chat(followup_messages)
-        except GeminiError as exc:
-            logger.warning("Follow-up Gemini call failed (%s); falling back to tool output.", exc)
+        except (GeminiError, GroqError) as exc:
+            logger.warning("Follow-up AI call failed (%s); falling back to tool output.", exc)
             reply = " ".join(r.message for _, _, r in results if r.message).strip()
 
         self._deliver_reply(reply, speak=speak)

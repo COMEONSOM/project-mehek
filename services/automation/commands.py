@@ -287,14 +287,39 @@ def build_default_registry() -> CommandRegistry:
     )
 
     registry.register(
+        "search_web",
+        lambda args: _wrap_desktop_result(
+            browser_ctrl.search_web(
+                query=str(args.get("query", "")),
+                search_provider=str(args.get("search_provider", "google")),
+                browser=args.get("browser"),
+                profile_name=args.get("profile_name"),
+            )
+        ),
+        description="Search the web using a specified search provider (google, bing, duckduckgo, youtube) and browser/profile.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING"},
+                "search_provider": {"type": "STRING"},
+                "browser": {"type": "STRING"},
+                "profile_name": {"type": "STRING"},
+            },
+            "required": ["query"],
+        },
+        needs_followup_reasoning=False,
+    )
+
+    registry.register(
         "open_website",
         lambda args: _wrap_desktop_result(
             browser_ctrl.open_site(
                 site_or_url=str(args.get("url", "")),
                 profile_name=args.get("profile_name"),
+                browser=args.get("browser"),
             )
         ),
-        description="Open a website or supported service (YouTube, WhatsApp Web, Gmail, Instagram, GitHub, etc.), optionally in a specific Chrome profile.",
+        description="Open a website or supported service (YouTube, WhatsApp Web, Gmail, Instagram, GitHub, etc.), optionally in a specific browser or Chrome profile.",
         parameters_schema={
             "type": "OBJECT",
             "properties": {
@@ -305,6 +330,10 @@ def build_default_registry() -> CommandRegistry:
                 "profile_name": {
                     "type": "STRING",
                     "description": "Optional Chrome profile name or alias.",
+                },
+                "browser": {
+                    "type": "STRING",
+                    "description": "Optional browser (chrome, edge, firefox).",
                 },
             },
             "required": ["url"],

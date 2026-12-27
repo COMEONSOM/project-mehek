@@ -70,11 +70,11 @@ def test_search_google_for_linear_programming_without_gemini(tmp_path: Path) -> 
 
     rows = capture.get_interactions()
     assert len(rows) == 1
-    assert rows[0]["execution_source"] == "deterministic_fast_path"
+    assert rows[0]["execution_source"] == "oblique_ai"
     assert rows[0]["action_name"] == "search_google"
 
     summary = analytics.compute_summary()
-    assert summary.execution_source_counts.get("deterministic_fast_path") == 1
+    assert summary.execution_source_counts.get("oblique_ai") == 1
     assert summary.fast_path_rate == 1.0
     assert summary.fast_path_success_rate == 1.0
 
@@ -100,7 +100,7 @@ def test_open_chrome_without_calling_gemini(tmp_path: Path) -> None:
     assert called == ["open_chrome"]
     llm.generate_with_tools.assert_not_called()
     llm.chat.assert_not_called()
-    assert capture.get_interactions()[0]["execution_source"] == "deterministic_fast_path"
+    assert capture.get_interactions()[0]["execution_source"] == "oblique_ai"
 
 
 def test_google_search_query_parameters_are_url_encoded() -> None:
@@ -182,8 +182,8 @@ def test_ambiguous_commands_fall_back_to_gemini_and_analytics_distinguish_source
 
     summary = analytics.compute_summary()
     assert summary.execution_source_counts == {
-        "deterministic_fast_path": 1,
-        "gemini_tool": 1,
+        "oblique_ai": 1,
+        "gemini": 1,
     }
     assert summary.fast_path_rate == 0.5
 
@@ -272,7 +272,7 @@ def test_find_latest_pdf_and_aliases_execute_locally_without_gemini(tmp_path: Pa
     llm.chat.assert_not_called()
 
     rows = capture.get_interactions()
-    assert rows[0]["execution_source"] == "deterministic_fast_path"
+    assert rows[0]["execution_source"] == "oblique_ai"
     assert rows[0]["action_name"] == "search_pdfs"
 
 
@@ -306,4 +306,4 @@ def test_find_pdf_in_downloads_restricts_directory_and_handles_empty(tmp_path: P
         reply_found = mehek.think("Find PDF in Downloads", speak=False)
         assert "assignment.pdf" in reply_found
         llm.generate_with_tools.assert_not_called()
-        assert capture.get_interactions()[0]["execution_source"] == "deterministic_fast_path"
+        assert capture.get_interactions()[0]["execution_source"] == "oblique_ai"

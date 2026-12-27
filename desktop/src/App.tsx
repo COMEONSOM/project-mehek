@@ -20,7 +20,7 @@ import type {
   VoiceSetupReport,
   VoiceState,
 } from "./types";
-import mehekIcon from "../assets/branding/mehek-symbol.png";
+import mehekIcon from "../assets/branding/only-mehek-original.png";
 
 const MODE_STORAGE_KEY = "mehek_interaction_mode";
 
@@ -40,6 +40,11 @@ export function App() {
     "starting"
   );
   const [execStatus, setExecStatus] = useState<string>("idle");
+  const [providerStatus, setProviderStatus] = useState<{
+    provider: string;
+    state: string;
+    message: string;
+  } | null>(null);
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [voiceDetail, setVoiceDetail] = useState<string>("");
   const [audioLevel, setAudioLevel] = useState<number>(0);
@@ -192,6 +197,12 @@ export function App() {
         }
       } else if (type === "execution_status") {
         setExecStatus(String(event.status || "idle"));
+      } else if (type === "provider_status") {
+        setProviderStatus({
+          provider: String(event.provider || ""),
+          state: String(event.state || "running"),
+          message: String(event.message || ""),
+        });
       } else if (type === "mic_status") {
         setMuted(Boolean(event.muted));
       } else if (type === "setup_progress") {
@@ -298,6 +309,14 @@ export function App() {
               ? `ONLINE · ${execStatus.toUpperCase()}`
               : backendStatus.toUpperCase()}
           </span>
+          {providerStatus && (
+            <span
+              className={`provider-pill ${providerStatus.state}`}
+              data-testid="provider-status"
+            >
+              {providerStatus.message}
+            </span>
+          )}
           {(backendStatus === "crashed" || backendStatus === "error") && (
             <button
               className="icon-btn danger"

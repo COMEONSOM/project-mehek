@@ -4,8 +4,9 @@
 
 # Recommended runtime: CPython 3.14 (64-bit)
 
-# ── Cloud AI (Google Gemini) ────────────────────────────────────────────────
+# ── Cloud AI (Google Gemini & Groq) ─────────────────────────────────────────
 google-genai>=1.0.0
+groq>=1.0.0
 
 # ── Memory / Vector Database ────────────────────────────────────────────────
 chromadb>=1.0.0

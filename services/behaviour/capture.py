@@ -99,7 +99,11 @@ class BehaviouralCaptureEngine:
                     app_name TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     execution_source TEXT NOT NULL DEFAULT 'gemini_chat',
-                    fallback_used INTEGER NOT NULL DEFAULT 0
+                    fallback_used INTEGER NOT NULL DEFAULT 0,
+                    matched_entity TEXT NOT NULL DEFAULT '',
+                    matched_alias TEXT NOT NULL DEFAULT '',
+                    similarity_score REAL NOT NULL DEFAULT 0.0,
+                    context_used INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_interactions_ts ON interactions(timestamp);
@@ -139,6 +143,14 @@ class BehaviouralCaptureEngine:
                 conn.execute(
                     "ALTER TABLE interactions ADD COLUMN fallback_used INTEGER NOT NULL DEFAULT 0"
                 )
+            for col_name, col_def in (
+                ("matched_entity", "TEXT NOT NULL DEFAULT ''"),
+                ("matched_alias", "TEXT NOT NULL DEFAULT ''"),
+                ("similarity_score", "REAL NOT NULL DEFAULT 0.0"),
+                ("context_used", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE interactions ADD COLUMN {col_name} {col_def}")
 
     # ------------------------------------------------------------------ #
     # Recording API                                                      #
@@ -161,6 +173,10 @@ class BehaviouralCaptureEngine:
         error_message: str = "",
         execution_source: str = "gemini_chat",
         fallback_used: bool = False,
+        matched_entity: str = "",
+        matched_alias: str = "",
+        similarity_score: float = 0.0,
+        context_used: bool = False,
     ) -> int:
         """Record a single user interaction without storing raw sensitive content."""
         now_iso = self._now_iso()
@@ -186,8 +202,9 @@ class BehaviouralCaptureEngine:
                     raw_command, action_name, action_params_json, status,
                     first_attempt_success, is_correction, response_time_ms,
                     execution_time_ms, app_name, error_message, execution_source,
-                    fallback_used
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fallback_used, matched_entity, matched_alias,
+                    similarity_score, context_used
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -206,6 +223,10 @@ class BehaviouralCaptureEngine:
                     self._redact_sensitive(error_message),
                     execution_source,
                     1 if fallback_used else 0,
+                    matched_entity,
+                    matched_alias,
+                    float(similarity_score),
+                    1 if context_used else 0,
                 ),
             )
             return int(cursor.lastrowid or 0)

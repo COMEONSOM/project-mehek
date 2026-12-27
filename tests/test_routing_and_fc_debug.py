@@ -51,7 +51,7 @@ def test_python_version_commands_use_deterministic_engine(tmp_path: Path) -> Non
     llm.chat.assert_not_called()
     rows = capture.get_interactions()
     assert len(rows) == len(phrases)
-    assert all(r["execution_source"] == "deterministic_fast_path" for r in rows)
+    assert all(r["execution_source"] == "oblique_ai" for r in rows)
 
 
 def test_pdf_search_aliases_and_open_powershell_and_google_search_without_gemini(tmp_path: Path) -> None:
@@ -93,7 +93,7 @@ def test_pdf_search_aliases_and_open_powershell_and_google_search_without_gemini
 
     assert executed == ["app:powershell", "google:Linear Programming"]
     llm.generate_with_tools.assert_not_called()
-    assert all(r["execution_source"] == "deterministic_fast_path" for r in capture.get_interactions())
+    assert all(r["execution_source"] == "oblique_ai" for r in capture.get_interactions())
 
 
 def test_unknown_natural_language_uses_gemini(tmp_path: Path) -> None:
@@ -108,7 +108,7 @@ def test_unknown_natural_language_uses_gemini(tmp_path: Path) -> None:
     reply = mehek.think("Explain why my React build might fail on Windows", speak=False)
     assert "dependency" in reply
     llm.generate_with_tools.assert_called_once()
-    assert capture.get_interactions()[0]["execution_source"] == "gemini_chat"
+    assert capture.get_interactions()[0]["execution_source"] == "gemini"
 
 
 def test_function_call_response_parsed_without_touching_response_text() -> None:
@@ -163,4 +163,4 @@ def test_failed_followup_does_not_reexecute_action(tmp_path: Path) -> None:
     assert "notes.txt" in reply
     llm.generate_with_tools.assert_called_once()
     llm.continue_with_tool_results.assert_called_once()
-    assert capture.get_interactions()[0]["execution_source"] == "gemini_tool"
+    assert capture.get_interactions()[0]["execution_source"] == "gemini"

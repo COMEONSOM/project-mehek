@@ -67,6 +67,36 @@ class Settings:
     def gemini_max_retries(self) -> int:
         return max(0, int(os.getenv("GEMINI_MAX_RETRIES", "2")))
 
+    # ── Groq Cloud AI ─────────────────────────────────────────────────────────
+
+    @property
+    def groq_api_key(self) -> str:
+        return os.getenv("GROQ_API_KEY", "").strip()
+
+    @property
+    def has_groq_api_key(self) -> bool:
+        return bool(self.groq_api_key)
+
+    @property
+    def groq_model(self) -> str:
+        return os.getenv("GROQ_MODEL", "").strip() or "llama-3.3-70b-versatile"
+
+    @property
+    def groq_enabled(self) -> bool:
+        return os.getenv("GROQ_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_free_tier_only(self) -> bool:
+        return os.getenv("GROQ_FREE_TIER_ONLY", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_daily_request_limit(self) -> int:
+        return max(1, int(os.getenv("GROQ_DAILY_REQUEST_LIMIT", "250")))
+
+    @property
+    def groq_timeout_seconds(self) -> float:
+        return float(os.getenv("GROQ_TIMEOUT_SECONDS", "25"))
+
     # ── Multi-Engine AI & Zero-Cost Protection ────────────────────────────────
 
     @property

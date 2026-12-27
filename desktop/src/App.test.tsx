@@ -97,4 +97,32 @@ describe("Mehek Desktop Dual-Mode UI", () => {
     });
     expect(screen.getByText("Restart Backend")).toBeInTheDocument();
   });
+
+  it("displays live Oblique AI, Groq, and Gemini provider status indicators", () => {
+    render(<App />);
+    act(() => {
+      eventListener?.({ type: "ready", voice_state: "idle" });
+      eventListener?.({ type: "provider_status", provider: "oblique_ai", state: "running", message: "Oblique AI is running" });
+    });
+    expect(screen.getByTestId("provider-status")).toHaveTextContent("Oblique AI is running");
+
+    act(() => {
+      eventListener?.({ type: "provider_status", provider: "groq", state: "running", message: "Groq is running" });
+    });
+    expect(screen.getByTestId("provider-status")).toHaveTextContent("Groq is running");
+
+    act(() => {
+      eventListener?.({ type: "provider_status", provider: "groq", state: "unavailable", message: "Groq is unavailable. Switching to Gemini..." });
+    });
+    expect(screen.getByTestId("provider-status")).toHaveTextContent("Groq is unavailable. Switching to Gemini...");
+
+    act(() => {
+      eventListener?.({ type: "provider_status", provider: "gemini", state: "running", message: "Gemini is running" });
+    });
+    expect(screen.getByTestId("provider-status")).toHaveTextContent("Gemini is running");
+
+    // Preserved in Voice Mode too
+    fireEvent.click(screen.getByText("[ VOICE MODE ]"));
+    expect(screen.getByTestId("provider-status")).toHaveTextContent("Gemini is running");
+  });
 });
