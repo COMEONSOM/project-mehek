@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from configs.settings import settings
+
 try:
     import pyautogui
 except ImportError as exc:  # pragma: no cover
@@ -21,8 +23,12 @@ class ScreenshotConfig:
     Configuration for screen capture.
     """
 
-    output_dir: Path = Path("data/screenshots")
+    output_dir: Optional[Path] = None
     default_prefix: str = "screen"
+
+    def __post_init__(self) -> None:
+        if self.output_dir is None:
+            self.output_dir = settings.screenshots_dir
 
 
 class ScreenshotService:

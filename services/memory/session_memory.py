@@ -18,6 +18,8 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from configs.settings import settings
+
 logger = logging.getLogger(__name__)
 
 SESSION_PATH = Path("data/sessions/current_session.json")
@@ -33,8 +35,8 @@ class SessionMemory:
     so Mehek remembers context across turns.
     """
 
-    def __init__(self, path: Path = SESSION_PATH) -> None:
-        self._path = path
+    def __init__(self, path: Path | None = None) -> None:
+        self._path = Path(path) if path is not None else settings.data_root / "sessions" / "current_session.json"
         self._summary: str = ""
         self._started_at: datetime = datetime.now()
         self._load_if_recent()

@@ -4,7 +4,7 @@ Central settings object for Mehek.
 
 Usage anywhere in the project:
     from configs.settings import settings
-    print(settings.openai_model)
+    print(settings.gemini_model)
 """
 
 from __future__ import annotations
@@ -14,78 +14,141 @@ from pathlib import Path
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+
+    _explicit_env = os.getenv("MEHEK_ENV_FILE", "").strip()
+    if _explicit_env and Path(_explicit_env).exists():
+        load_dotenv(_explicit_env)
+    else:
+        _appdata_env = Path(os.environ.get("APPDATA", "")) / "Mehek" / ".env"
+        if _appdata_env.exists():
+            load_dotenv(_appdata_env)
+        load_dotenv()
 except ImportError:
     pass  # dotenv is optional; values can come from real env vars
 
 
 class Settings:
     """
-    Reads environment variables once at import time and exposes
-    them as typed properties.  Keeps all config in one place so
-    nothing is scattered across files.
+    Reads environment variables and exposes them as typed properties.
+    Keeps all config in one place so nothing is scattered across files.
     """
 
-    # ── OpenAI ────────────────────────────────────────────────────────────────
+    # ── Google Gemini ─────────────────────────────────────────────────────────
 
     @property
-    def openai_api_key(self) -> str:
-        val = os.getenv("OPENAI_API_KEY", "")
-        if not val:
-            raise EnvironmentError(
-                "OPENAI_API_KEY is not set. Add it to your .env file."
-            )
-        return val
+    def gemini_api_key(self) -> str:
+        return os.getenv("GEMINI_API_KEY", "").strip()
 
     @property
-    def openai_model(self) -> str:
-        return os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+    def has_gemini_api_key(self) -> bool:
+        return bool(self.gemini_api_key)
 
     @property
-    def openai_temperature(self) -> float:
-        return float(os.getenv("OPENAI_TEMPERATURE", "0.3"))
+    def gemini_model(self) -> str:
+        return os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 
     @property
-    def openai_max_tokens(self) -> int:
-        return int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "1200"))
+    def gemini_vision_model(self) -> str:
+        return os.getenv("GEMINI_VISION_MODEL", self.gemini_model).strip()
 
     @property
-    def openai_base_url(self) -> str | None:
-        return os.getenv("OPENAI_BASE_URL") or None
+    def gemini_temperature(self) -> float:
+        return float(os.getenv("GEMINI_TEMPERATURE", "0.4"))
+
+    @property
+    def gemini_max_tokens(self) -> int:
+        return int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "1200"))
+
+    @property
+    def gemini_timeout_seconds(self) -> float:
+        return float(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))
+
+    @property
+    def gemini_max_retries(self) -> int:
+        return max(0, int(os.getenv("GEMINI_MAX_RETRIES", "2")))
+
+    # ── Multi-Engine AI & Zero-Cost Protection ────────────────────────────────
+
+    @property
+    def ai_primary_provider(self) -> str:
+        return os.getenv("AI_PRIMARY_PROVIDER", "gemini").strip().lower()
+
+    @property
+    def ai_fallback_provider(self) -> str:
+        return os.getenv("AI_FALLBACK_PROVIDER", "ollama").strip().lower()
+
+    @property
+    def local_fallback_enabled(self) -> bool:
+        return os.getenv("LOCAL_FALLBACK_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def ollama_base_url(self) -> str:
+        return os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
+
+    @property
+    def ollama_model(self) -> str:
+        return os.getenv("OLLAMA_MODEL", "").strip()
+
+    @property
+    def gemini_enabled(self) -> bool:
+        return os.getenv("GEMINI_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def gemini_free_tier_only(self) -> bool:
+        return os.getenv("GEMINI_FREE_TIER_ONLY", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def gemini_daily_request_limit(self) -> int:
+        return max(1, int(os.getenv("GEMINI_DAILY_REQUEST_LIMIT", "250")))
+
+    @property
+    def usage_budget_path(self) -> Path:
+        return Path(os.getenv("GEMINI_USAGE_FILE", str(self.data_root / "behaviour" / "usage_budget.json")))
 
     # ── Voice ─────────────────────────────────────────────────────────────────
-
-    @property
-    def transcribe_model(self) -> str:
-        return os.getenv("OPENAI_TRANSCRIBE_MODEL", "whisper-1")
-
-    @property
-    def tts_model(self) -> str:
-        return os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
-
-    @property
-    def tts_voice(self) -> str:
-        return os.getenv("OPENAI_TTS_VOICE", "nova")
 
     @property
     def wake_word(self) -> str:
         return os.getenv("MEHEK_WAKE_WORD", "hey mehek").lower().strip()
 
+    @property
+    def voice_mode(self) -> bool:
+        return os.getenv("MEHEK_VOICE_MODE", "true").lower() == "true"
+
     # ── Memory ────────────────────────────────────────────────────────────────
 
     @property
+    def data_root(self) -> Path:
+        custom = os.getenv("MEHEK_DATA_DIR", "").strip()
+        return Path(custom) if custom else Path("data")
+
+    @property
     def memory_dir(self) -> Path:
-        return Path(os.getenv("MEHEK_MEMORY_DIR", "data/embeddings"))
+        return Path(os.getenv("MEHEK_MEMORY_DIR", str(self.data_root / "memory" / "chroma")))
 
     @property
     def memory_collection(self) -> str:
         return os.getenv("MEHEK_MEMORY_COLLECTION", "mehek_memory")
 
-    # ── Behaviour ─────────────────────────────────────────────────────────────
+    # ── Behavioural Capture & Personalization ─────────────────────────────────
 
     @property
-    def voice_mode(self) -> bool:
-        return os.getenv("MEHEK_VOICE_MODE", "true").lower() == "true"
+    def behaviour_db_path(self) -> Path:
+        return Path(os.getenv("MEHEK_BEHAVIOUR_DB", str(self.data_root / "behaviour" / "behaviour.db")))
+
+    @property
+    def behaviour_retention_days(self) -> int:
+        return max(1, int(os.getenv("MEHEK_BEHAVIOUR_RETENTION_DAYS", "90")))
+
+    @property
+    def store_raw_transcripts(self) -> bool:
+        return os.getenv("MEHEK_STORE_RAW_TRANSCRIPTS", "false").lower() == "true"
+
+    @property
+    def personalization_dir(self) -> Path:
+        return Path(os.getenv("MEHEK_PERSONALIZATION_DIR", str(self.data_root / "personalization")))
+
+    # ── Behaviour ─────────────────────────────────────────────────────────────
 
     @property
     def debug(self) -> bool:
@@ -95,24 +158,30 @@ class Settings:
     def confirm_risky(self) -> bool:
         return os.getenv("MEHEK_CONFIRM_RISKY", "true").lower() == "true"
 
+    @property
+    def action_timeout_seconds(self) -> float:
+        return float(os.getenv("MEHEK_ACTION_TIMEOUT_SECONDS", "15"))
+
     # ── Data dirs ─────────────────────────────────────────────────────────────
 
     @property
     def screenshots_dir(self) -> Path:
-        return Path("data/screenshots")
+        return self.data_root / "screenshots"
 
     @property
     def voice_dir(self) -> Path:
-        return Path("data/voice")
+        return self.data_root / "voice"
 
     @property
     def logs_dir(self) -> Path:
-        return Path("data/logs")
+        return self.data_root / "logs"
 
     def ensure_dirs(self) -> None:
         """Create all required data directories on first run."""
         for d in [
             self.memory_dir,
+            self.behaviour_db_path.parent,
+            self.personalization_dir,
             self.screenshots_dir,
             self.voice_dir,
             self.logs_dir,

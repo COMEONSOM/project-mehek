@@ -38,6 +38,17 @@ ENV/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.jks
+*service-account*.json
+*credentials*.json
+id_rsa*
+id_ed25519*
 
 # =========================
 # IDE / editor
@@ -90,15 +101,23 @@ htmlcov/
 # =========================
 data/memory/
 data/sessions/
+<<<<<<< HEAD
+data/behaviour/
+data/personalization/
+=======
 data/sessions/*.json
+>>>>>>> origin/main
 data/tts/
 data/recordings/
+data/screenshots/
+data/voice/
+data/logs/
 data/temp/
 data/cache/
-data/*.wav
-data/*.mp3
-data/*.flac
-data/*.ogg
+*.wav
+*.mp3
+*.flac
+*.ogg
 
 # =========================
 # Piper runtime / large local assets
@@ -119,6 +138,9 @@ piper/
 *.db
 *.duckdb
 *.parquet
+*.bak
+*.dump
+*.sql
 
 # =========================
 # Build outputs
@@ -130,6 +152,13 @@ piper/
 *.apk
 *.jar
 *.war
+desktop/node_modules/
+desktop/dist/
+desktop/dist-electron/
+desktop/release/
+desktop/.vite/
+desktop/coverage/
+*.tsbuildinfo
 
 # =========================
 # Archive / backup files
