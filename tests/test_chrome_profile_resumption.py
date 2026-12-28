@@ -129,6 +129,7 @@ def test_website_commands_resume_after_profile_selection_zero_gemini(tmp_path: P
         ("Open Instagram", "https://www.instagram.com"),
         ("Open Facebook", "https://www.facebook.com"),
     ):
+        mehek.session_selected_profile = None
         r1 = mehek.think(cmd, speak=False)
         assert "Multiple Chrome profiles found" in r1
         with patch.object(profile_mgr, "_find_chrome_executable", return_value="chrome.exe"), patch(

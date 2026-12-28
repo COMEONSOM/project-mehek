@@ -66,7 +66,7 @@ def test_orchestrator_handles_missing_key_and_offline_gracefully(tmp_path: Path)
         capture=capture,
         personalization=personalization,
     )
-    reply = mehek.think("Hello", speak=False)
+    reply = mehek.think("Explain quantum entanglement in detail", speak=False)
     assert "temporarily unavailable" in reply.lower()
 
     # Offline / connection error
@@ -82,7 +82,7 @@ def test_orchestrator_handles_missing_key_and_offline_gracefully(tmp_path: Path)
         capture=capture,
         personalization=personalization,
     )
-    offline_reply = mehek_offline.think("Hello", speak=False)
+    offline_reply = mehek_offline.think("Explain quantum entanglement in detail", speak=False)
     assert "temporarily unavailable" in offline_reply.lower()
 
 

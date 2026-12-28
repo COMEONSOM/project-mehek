@@ -186,8 +186,79 @@ class ElectronBridge:
                     "tts": self.tts.describe_capabilities(),
                     "has_pending_action": self.mehek._pending_action is not None,
                     "user_label": self.mehek._user_label(),
+                    "settings_snapshot": self._build_settings_snapshot(),
                 }
             )
+
+        elif kind == "set_operating_mode":
+            mode = str(cmd.get("mode", "")).strip().lower()
+            try:
+                new_mode = self.mehek.provider_manager.mode_manager.set_mode(mode)
+                self.emit(
+                    {
+                        "type": "operating_mode_updated",
+                        "mode": new_mode,
+                        "settings_snapshot": self._build_settings_snapshot(),
+                    }
+                )
+            except ValueError as exc:
+                self.emit({"type": "error", "message": str(exc)})
+
+        elif kind == "delete_memory":
+            key = str(cmd.get("key", "")).strip()
+            if key:
+                self.mehek.memory_controller.delete_memory(key)
+            self.emit(
+                {
+                    "type": "bridge_state",
+                    "voice_state": self.voice_state,
+                    "voice_style": self.voice_style,
+                    "language": self.language,
+                    "muted": self.muted,
+                    "tts_enabled": self.tts_enabled,
+                    "tts": self.tts.describe_capabilities(),
+                    "has_pending_action": self.mehek._pending_action is not None,
+                    "user_label": self.mehek._user_label(),
+                    "settings_snapshot": self._build_settings_snapshot(),
+                }
+            )
+
+        elif kind == "settings_update":
+            if "user_label" in cmd:
+                new_name = str(cmd["user_label"] or "").strip()
+                if new_name:
+                    self.mehek.capture.set_preference("user_name", new_name)
+            if "default_profile" in cmd:
+                prof = str(cmd["default_profile"] or "").strip()
+                self.mehek.session_selected_profile = prof or None
+            self.emit(
+                {
+                    "type": "bridge_state",
+                    "voice_state": self.voice_state,
+                    "voice_style": self.voice_style,
+                    "language": self.language,
+                    "muted": self.muted,
+                    "tts_enabled": self.tts_enabled,
+                    "tts": self.tts.describe_capabilities(),
+                    "has_pending_action": self.mehek._pending_action is not None,
+                    "user_label": self.mehek._user_label(),
+                    "settings_snapshot": self._build_settings_snapshot(),
+                }
+            )
+
+        elif kind == "set_operating_mode":
+            mode = str(cmd.get("mode", "")).strip().lower()
+            try:
+                new_mode = self.mehek.provider_manager.mode_manager.set_mode(mode)
+                self.emit(
+                    {
+                        "type": "operating_mode_updated",
+                        "mode": new_mode,
+                        "settings_snapshot": self._build_settings_snapshot(),
+                    }
+                )
+            except ValueError as exc:
+                self.emit({"type": "error", "message": str(exc)})
 
         elif kind in {"command", "text_command"}:
             req_id = str(cmd.get("id", "")).strip() or None
@@ -229,17 +300,38 @@ class ElectronBridge:
                 self._set_voice_state("idle")
 
         elif kind == "tts_config":
-            cfg = self.tts.configure(
-                voice_name=cmd.get("voice_name"),
-                speed=cmd.get("speed"),
-                volume=cmd.get("volume"),
-            )
             if "enabled" in cmd:
                 self.tts_enabled = bool(cmd["enabled"])
-            self.emit({"type": "tts_config_updated", **cfg, "enabled": self.tts_enabled})
+            if "language" in cmd and cmd["language"]:
+                self.language = str(cmd["language"]).strip().lower() or "en"
+            cfg = self.tts.configure(
+                voice_id=cmd.get("voice_id"),
+                voice_name=cmd.get("voice_name"),
+                bengali_voice_id=cmd.get("bengali_voice_id"),
+                speed=cmd.get("speed"),
+                volume=cmd.get("volume"),
+                enabled=self.tts_enabled,
+                language=self.language,
+                auto_language_routing=cmd.get("auto_language_routing"),
+            )
+            self.emit({"type": "tts_config_updated", **cfg, "tts": self.tts.describe_capabilities()})
+
+        elif kind == "tts_preview":
+            voice_id = str(cmd.get("voice_id") or "").strip()
+            sample = str(cmd.get("text") or "Hello Somu, I am Mehek. How can I help you today?")
+
+            def _run_preview() -> None:
+                self._set_voice_state("speaking", detail="Previewing voice...")
+                self.emit({"type": "speech_status", "state": "speaking"})
+                try:
+                    self.tts.preview_voice(voice_id, sample)
+                finally:
+                    self._set_voice_state("idle")
+
+            threading.Thread(target=_run_preview, daemon=True).start()
 
         elif kind == "tts_test":
-            sample = str(cmd.get("text", "Hello, I am Mehek. Offline speech is ready."))
+            sample = str(cmd.get("text", "Hello Somu, I am Mehek. How can I help you today?"))
             threading.Thread(
                 target=self._speak_text,
                 args=(sample,),
@@ -270,6 +362,115 @@ class ElectronBridge:
     # ------------------------------------------------------------------ #
     # Text Mode Execution                                                #
     # ------------------------------------------------------------------ #
+
+    def _build_settings_snapshot(self) -> Dict[str, Any]:
+        """Return a sanitized, non-secret snapshot for the modular Settings Centre."""
+        from configs.settings import settings
+        from services.automation.app_discovery import get_app_discovery
+        from services.automation.chrome_profiles import ChromeProfileManager
+
+        try:
+            profiles = [
+                {
+                    "display_name": p.display_name,
+                    "directory": p.directory,
+                    "alias": p.alias or "",
+                }
+                for p in ChromeProfileManager().list_profiles()
+            ]
+        except Exception:
+            profiles = []
+
+        try:
+            apps_count = len(get_app_discovery().catalog.list_apps())
+        except Exception:
+            apps_count = 0
+
+        try:
+            kpis = self.mehek.analytics.compute_kpis()
+        except Exception:
+            kpis = {}
+
+        try:
+            budget_summary = self.mehek.budget.summary()
+        except Exception:
+            budget_summary = {}
+
+        try:
+            groq_pool = self.mehek.provider_manager.model_manager.get_pool_status()
+        except Exception:
+            groq_pool = {}
+
+        try:
+            mode_status = self.mehek.provider_manager.mode_manager.get_mode_status()
+        except Exception:
+            mode_status = {"mode": "adaptive", "allowed_providers": [], "blocked_providers": [], "execution_priority": []}
+
+        try:
+            fb = self.mehek.provider_manager.fallback
+            ollama_status = fb.inspect_status() if fb is not None and hasattr(fb, "inspect_status") else {
+                "ollama_installed": False,
+                "service_running": False,
+                "installed_models": [],
+                "selected_model": "",
+                "qwen_available": False,
+            }
+        except Exception:
+            ollama_status = {
+                "ollama_installed": False,
+                "service_running": False,
+                "installed_models": [],
+                "selected_model": "",
+                "qwen_available": False,
+            }
+
+        return {
+            "ai_providers": {
+                "operating_mode": mode_status,
+                "ollama": ollama_status,
+                "priority": ["Oblique AI", "Groq", "Gemini"],
+                "oblique": {
+                    "active": True,
+                    "discovered_apps": apps_count,
+                },
+                "groq": {
+                    "enabled": bool(settings.groq_enabled),
+                    "available": bool(self.mehek.groq.is_available()),
+                    "model": settings.groq_model,
+                    "free_tier_only": bool(settings.groq_free_tier_only),
+                    "usage": budget_summary.get("groq", {}),
+                },
+                "groq_pool": groq_pool,
+                "gemini": {
+                    "enabled": True,
+                    "available": bool(settings.gemini_api_key),
+                    "model": settings.gemini_model,
+                    "usage": budget_summary.get("gemini", {}),
+                },
+            },
+            "browser": {
+                "profiles": profiles,
+                "default_profile": self.mehek.session_selected_profile or "",
+            },
+            "automation": {
+                "destructive_confirmation": True,
+                "arbitrary_shell_blocked": True,
+                "discovered_apps": apps_count,
+                "workflows": list(self.mehek.personalization.get_workflows().keys()),
+            },
+            "memory": {
+                "kpis": kpis,
+                "workflows_count": len(self.mehek.personalization.get_workflows()),
+                "saved_profile": self.mehek.memory_controller.inspect_memories().get("profile", {}),
+                "superseded_count": len(self.mehek.memory_controller.inspect_memories().get("superseded", [])),
+            },
+            "privacy": {
+                "raw_transcripts_stored": False,
+                "audio_retained": False,
+                "credentials_protected": True,
+            },
+            "stt": SpeechToText.get_language_support_info(self.language),
+        }
 
     def _run_text_turn(self, text: str, speak_reply: bool, req_id: Optional[str] = None) -> None:
         status_evt: Dict[str, Any] = {"type": "execution_status", "status": "running", "source": "text"}

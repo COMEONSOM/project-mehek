@@ -25,10 +25,18 @@ logger = logging.getLogger(__name__)
 class GroqError(RuntimeError):
     """Base error for Groq provider."""
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None, category: str = "api_error") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        category: str = "api_error",
+        headers: Optional[Dict[str, Any]] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.category = category
+        self.headers = dict(headers) if headers else {}
 
 
 class GroqConfigError(GroqError):
@@ -78,13 +86,15 @@ class GroqProvider:
         messages: List[Message],
         *,
         tools: Optional[List[types.Tool]] = None,
+        model_override: Optional[str] = None,
     ) -> GeminiTurnResult:
         client = self._get_client()
         groq_tools = self._convert_tools(tools)
         groq_messages = self._prepare_messages(messages)
+        target_model = (model_override or self.model).strip()
 
         kwargs: Dict[str, Any] = {
-            "model": self.model,
+            "model": target_model,
             "messages": groq_messages,
             "temperature": settings.gemini_temperature,
             "max_tokens": settings.gemini_max_tokens,
@@ -94,8 +104,15 @@ class GroqProvider:
             kwargs["tool_choice"] = "auto"
 
         start = time.perf_counter()
+        headers: Dict[str, Any] = {}
         try:
-            response = client.chat.completions.create(**kwargs)
+            with_raw = getattr(client.chat.completions, "with_raw_response", None)
+            if with_raw is not None:
+                raw_resp = with_raw.create(**kwargs)
+                headers = dict(getattr(raw_resp, "headers", {}) or {})
+                response = raw_resp.parse()
+            else:
+                response = client.chat.completions.create(**kwargs)
         except Exception as exc:
             raise self._translate_exception(exc) from exc
 
@@ -113,10 +130,11 @@ class GroqProvider:
             text="" if calls else content,
             function_calls=calls,
             latency_ms=latency_ms,
-            model=self.model,
+            model=target_model,
             finish_reason=str(getattr(choices[0], "finish_reason", "") or ""),
             model_content={
                 "assistant_message": msg,
+                "headers": headers,
                 "usage": {
                     "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
                     "output_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
@@ -288,8 +306,15 @@ class GroqProvider:
     def _translate_exception(exc: Exception) -> GroqError:
         if isinstance(exc, GroqError):
             return exc
+        resp = getattr(exc, "response", None)
+        hdrs = dict(getattr(resp, "headers", {}) or {}) if resp is not None else {}
         if isinstance(exc, RateLimitError):
-            return GroqUnavailableError("Groq rate limit or quota reached.", status_code=429, category="rate_limit")
+            return GroqUnavailableError(
+                "Groq rate limit or quota reached.",
+                status_code=429,
+                category="rate_limit",
+                headers=hdrs,
+            )
         if isinstance(exc, APITimeoutError):
             return GroqUnavailableError("Groq request timed out.", status_code=504, category="timeout")
         if isinstance(exc, APIConnectionError):
@@ -297,6 +322,10 @@ class GroqProvider:
         if isinstance(exc, APIStatusError):
             code = getattr(exc, "status_code", None)
             if code in {401, 403}:
-                return GroqConfigError("Groq authentication failed.", status_code=code, category="auth")
-            return GroqUnavailableError(f"Groq service error (HTTP {code}).", status_code=code, category="http_error")
+                return GroqConfigError("Groq authentication failed.", status_code=code, category="auth", headers=hdrs)
+            if code == 400:
+                return GroqConfigError("Groq rejected invalid request parameters.", status_code=400, category="invalid_request", headers=hdrs)
+            if code == 404:
+                return GroqUnavailableError("Groq model not found or unavailable.", status_code=404, category="model_not_found", headers=hdrs)
+            return GroqUnavailableError(f"Groq service error (HTTP {code}).", status_code=code, category="http_error", headers=hdrs)
         return GroqUnavailableError(f"Groq error: {type(exc).__name__}", category="unknown")

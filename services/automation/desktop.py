@@ -137,37 +137,86 @@ def open_website(url: str) -> Dict[str, Any]:
     }
 
 
+def _launch_target_process(target: str) -> Optional[int]:
+    """Launch an executable, URI, or .lnk shortcut and return its PID if available."""
+    if target.endswith(":"):
+        os.startfile(target)  # type: ignore[attr-defined]
+        return None
+    if target.lower().endswith(".lnk"):
+        os.startfile(target)  # type: ignore[attr-defined]
+        return None
+
+    exe_name = Path(target).name.lower()
+    creationflags = 0
+    if os.name == "nt" and exe_name in {"powershell.exe", "pwsh.exe", "cmd.exe"}:
+        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+    proc = subprocess.Popen([target], shell=False, creationflags=creationflags)
+    return getattr(proc, "pid", None)
+
+
 def launch_application(app_name: str) -> Dict[str, Any]:
-    """Launch an installed application from the safe allowlist or Start Menu shortcuts."""
+    """Launch an installed application via allowlist, Start Menu, or dynamic discovery."""
+    from services.automation.app_discovery import get_app_discovery
+    from services.automation.execution_verifier import get_execution_ledger, verify_launch
+
     raw = (app_name or "").strip()
     if not raw:
         return {"success": False, "message": "Application name cannot be empty."}
 
     key = raw.lower()
+    resolved_name = raw
+    target: Optional[str] = None
+
     candidates = _APP_ALIASES.get(key)
     if candidates:
-        exe = _find_executable(candidates)
-        if exe:
-            if exe.endswith(":"):
-                os.startfile(exe)  # type: ignore[attr-defined]
-            else:
-                subprocess.Popen([exe], shell=False)
-            return {"success": True, "message": f"Launched {raw}.", "application": raw, "target": exe}
+        target = _find_executable(candidates)
 
-    # Safe fallback: search Windows Start Menu .lnk shortcuts for an exact/substring match
-    shortcut = _find_start_menu_shortcut(key)
-    if shortcut is not None:
-        os.startfile(str(shortcut))  # type: ignore[attr-defined]
+    if not target:
+        shortcut = _find_start_menu_shortcut(key)
+        if shortcut is not None:
+            resolved_name = shortcut.stem
+            target = str(shortcut)
+
+    if not target:
+        discovered = get_app_discovery().resolve_or_discover(raw)
+        if discovered is not None:
+            resolved_name = discovered.display_name
+            target = discovered.launch_target
+
+    if not target:
         return {
-            "success": True,
-            "message": f"Launched {shortcut.stem}.",
-            "application": shortcut.stem,
-            "target": str(shortcut),
+            "success": False,
+            "message": f"Application '{raw}' was not found in the safe launcher list or Application Catalog.",
         }
 
+    try:
+        pid = _launch_target_process(target)
+    except Exception as exc:
+        return {
+            "success": False,
+            "message": f"Failed to launch {resolved_name} ({target}): {exc}",
+            "application": resolved_name,
+            "target": target,
+        }
+
+    record = verify_launch(
+        resolved_name,
+        target,
+        pid=pid,
+        action_name="launch_application",
+        timeout_s=0.8 if pid else 0.5,
+    )
+    get_execution_ledger().record_launch(record)
+
     return {
-        "success": False,
-        "message": f"Application '{raw}' was not found in the safe launcher list or Start Menu.",
+        "success": True if (pid or record.verified or target.endswith(":") or target.lower().endswith(".lnk")) else False,
+        "message": record.message if record.verified else f"Launched {resolved_name} ({target}).",
+        "application": resolved_name,
+        "target": target,
+        "pid": record.pid,
+        "window_title": record.window_title,
+        "window_visible": record.window_visible,
+        "verified": record.verified,
     }
 
 

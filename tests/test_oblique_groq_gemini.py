@@ -85,7 +85,7 @@ def test_groq_handles_unfamiliar_request_without_calling_gemini(tmp_path: Path) 
     groq.generate_with_tools.assert_called_once()
     llm.generate_with_tools.assert_not_called()
 
-    assert ("groq", "running", "Groq is running") in events
+    assert any(p == "groq" and s == "running" and msg.startswith("Groq is running") for p, s, msg in events)
     assert ("groq", "completed", "Groq completed the request.") in events
     assert capture.get_interactions()[0]["execution_source"] == "groq"
 

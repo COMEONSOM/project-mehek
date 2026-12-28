@@ -35,8 +35,8 @@ class FuzzyMatcher:
     def __init__(
         self,
         *,
-        high_threshold: float = 0.88,
-        medium_threshold: float = 0.72,
+        high_threshold: float = 0.89,
+        medium_threshold: float = 0.75,
         min_margin: float = 0.05,
     ) -> None:
         self.high_threshold = high_threshold

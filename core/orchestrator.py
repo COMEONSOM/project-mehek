@@ -90,6 +90,7 @@ class Mehek:
         capture: Optional[BehaviouralCaptureEngine] = None,
         analytics: Optional[BehaviouralAnalytics] = None,
         personalization: Optional[PersonalizationEngine] = None,
+        experience_memory: Optional[Any] = None,
     ) -> None:
         settings.ensure_dirs()
 
@@ -113,6 +114,16 @@ class Mehek:
             capture=self.capture,
             analytics=self.analytics,
         )
+        from services.oblique.experience_memory import ObliqueExperienceMemory
+        from services.oblique.memory_qa import ObliqueMemoryController
+
+        self.experience_memory = experience_memory or ObliqueExperienceMemory(
+            db_path=self.capture.db_path
+        )
+        self.memory_controller = ObliqueMemoryController(
+            memory=self.memory,
+            experience_memory=self.experience_memory,
+        )
         self.fast_matcher = fast_matcher or FastCommandMatcher(
             custom_aliases=self.personalization.get_aliases(),
             custom_workflows=self.personalization.get_workflows(),
@@ -126,6 +137,7 @@ class Mehek:
         self.turn_count = 0
         self._pending_action: Optional[PendingAction] = None
         self.pending_action_timeout_seconds = self.PENDING_ACTION_TIMEOUT_SECONDS
+        self.session_selected_profile: Optional[str] = None
 
         self.voice_enabled = settings.voice_mode if voice_enabled is None else voice_enabled
         self.recorder = None
@@ -344,24 +356,78 @@ class Mehek:
             "Oblique AI is running",
         )
 
+        # Level 1a: Persistent Memory Observation & Correction Handling (Text + Voice)
+        obs = self.memory_controller.observe_and_learn(
+            text,
+            source="voice" if self.voice_enabled else "text",
+        )
+        for mem_evt in obs.events:
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "memory",
+                mem_evt,
+            )
+        if obs.direct_reply:
+            self._deliver_reply(obs.direct_reply, speak=speak)
+            self._record_turn(
+                text,
+                status="success",
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="oblique_memory",
+            )
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI updated persistent memory.",
+            )
+            return obs.direct_reply
+
+        # Level 1b: Local-First Persistent Memory Retrieval (Identity/Profile QA)
+        mem_answer = self.memory_controller.try_answer_locally(text)
+        if mem_answer is not None:
+            reply_txt, mem_evt = mem_answer
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "memory",
+                mem_evt,
+            )
+            self._deliver_reply(reply_txt, speak=speak)
+            self._record_turn(
+                text,
+                status="success",
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="oblique_memory",
+            )
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI answered from persistent memory.",
+            )
+            return reply_txt
+
         # Check stateful pending deterministic selection (e.g. Chrome profile) first
         if self._pending_action is not None:
             if (time.monotonic() - self._pending_action.created_at) > self.pending_action_timeout_seconds:
                 self._pending_action = None
             elif self._pending_action.pending_selection == "chrome_profile":
-                reply = self._handle_pending_chrome_profile(
+                handled, reply = self._try_handle_pending_chrome_profile(
                     user_text=text,
                     turn_start=turn_start,
                     speak=speak,
                     confirm_callback=confirm_callback,
                 )
-                self._emit_provider_status(
-                    provider_status_callback,
-                    "oblique_ai",
-                    "completed",
-                    "Oblique AI completed the request.",
-                )
-                return reply
+                if handled:
+                    self._emit_provider_status(
+                        provider_status_callback,
+                        "oblique_ai",
+                        "completed",
+                        "Oblique AI completed the request.",
+                    )
+                    return reply
 
         fast_match = self.fast_matcher.match(text)
         if fast_match is not None:
@@ -383,8 +449,25 @@ class Mehek:
             )
             return reply
 
-        # Level 1b: Oblique AI Fuzzy / Contextual Command Understanding Engine
-        nlu_res = self.nlu.parse(text)
+        # Level 1b: Oblique AI Fuzzy / Contextual / Conversational Engine
+        nlu_res = self.nlu.parse(text, user_name=self._user_label())
+        if nlu_res.decision == "reply":
+            if nlu_res.clears_pending:
+                self._pending_action = None
+            self._deliver_reply(nlu_res.reply_message, speak=speak)
+            self._record_turn(
+                text,
+                status="success",
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="oblique_ai",
+            )
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI completed the request.",
+            )
+            return nlu_res.reply_message
         if nlu_res.decision == "clarify":
             self._deliver_reply(nlu_res.clarification_message, speak=speak)
             self._emit_provider_status(
@@ -395,6 +478,21 @@ class Mehek:
             )
             return nlu_res.clarification_message
         if nlu_res.decision == "execute" and nlu_res.intent is not None:
+            if nlu_res.intent.action in {"inspect_last_launch", "recover_failed_launch"}:
+                reply = self._handle_launch_inspection_or_recovery(
+                    action=nlu_res.intent.action,
+                    user_text=text,
+                    turn_start=turn_start,
+                    speak=speak,
+                )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI completed the request.",
+                )
+                return reply
+
             mapped_action, mapped_args = self._intent_to_command(nlu_res.intent)
             if mapped_action and self.registry.has(mapped_action):
                 self.nlu.context_manager.update(
@@ -426,6 +524,28 @@ class Mehek:
                     "Oblique AI completed the request.",
                 )
                 return reply
+
+        # Level 1c: Oblique AI Experience Memory (distilled / verified local reuse)
+        exp = self.experience_memory.retrieve_similar_experience(text)
+        if exp is not None and self.registry.has(exp.tool_name):
+            self.experience_memory.mark_reused(exp.episode_id)
+            reply = self._execute_fast_path(
+                user_text=text,
+                action_name=exp.tool_name,
+                arguments=exp.tool_args,
+                turn_start=turn_start,
+                speak=speak,
+                confirm_callback=confirm_callback,
+                similarity_score=exp.score,
+                context_used=True,
+            )
+            self._emit_provider_status(
+                provider_status_callback,
+                "oblique_ai",
+                "completed",
+                "Oblique AI completed the request using learned experience.",
+            )
+            return reply
 
         messages = self._build_prompt_messages(text)
         tools = self.registry.get_gemini_tools()
@@ -544,6 +664,16 @@ class Mehek:
             self._deliver_reply(reply, speak=speak)
             return reply
 
+        # Reuse session-selected Chrome profile for browser actions when not overridden
+        if (
+            action_name in {"open_website", "search_google", "search_youtube", "search_web", "open_chrome"}
+            and not arguments.get("profile_name")
+            and (arguments.get("browser") in {None, "chrome"})
+            and self.session_selected_profile
+        ):
+            arguments = dict(arguments)
+            arguments["profile_name"] = self.session_selected_profile
+
         cmd_result = self.registry.execute(action_name, arguments)
 
         if cmd_result.status == CommandStatus.PENDING_CONFIRMATION:
@@ -586,6 +716,12 @@ class Mehek:
             return reply
 
         self._pending_action = None
+        if (
+            cmd_result.status == CommandStatus.SUCCESS
+            and action_name in {"open_website", "search_google", "search_youtube", "search_web", "open_chrome"}
+            and arguments.get("profile_name")
+        ):
+            self.session_selected_profile = str(arguments["profile_name"])
         self.capture.record_interaction(
             session_id=self.session_id,
             user_command=user_text,
@@ -646,7 +782,96 @@ class Mehek:
                 parameters=arguments,
             )
 
+    def _handle_launch_inspection_or_recovery(
+        self,
+        *,
+        action: str,
+        user_text: str,
+        turn_start: float,
+        speak: bool,
+    ) -> str:
+        from services.automation.execution_verifier import (
+            find_windows,
+            get_execution_ledger,
+            is_pid_running,
+        )
+
+        ledger = get_execution_ledger()
+        last = ledger.last_launch
+        if last is None:
+            reply = "I haven't launched an application in this session yet."
+            self._deliver_reply(reply, speak=speak)
+            self._record_turn(
+                user_text,
+                status="success",
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="oblique_ai",
+            )
+            return reply
+
+        running = is_pid_running(last.pid) if last.pid else False
+        wins = find_windows(pid=last.pid, title_hint=last.app_name)
+        win_title = wins[0].title if wins else last.window_title
+
+        if action == "inspect_last_launch":
+            if running or wins:
+                details = [f"I launched {last.app_name} from `{last.target}`"]
+                if last.pid:
+                    details.append(f"PID {last.pid}")
+                if win_title:
+                    details.append(f"window '{win_title}' (visible={bool(wins)})")
+                reply = ", ".join(details) + "."
+            else:
+                reply = (
+                    f"I attempted to launch {last.app_name} (`{last.target}`), "
+                    "but no active process or visible window is currently detected."
+                )
+            self._deliver_reply(reply, speak=speak)
+            self._record_turn(
+                user_text,
+                status="success",
+                response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                execution_source="oblique_ai",
+            )
+            return reply
+
+        # action == "recover_failed_launch"
+        self.experience_memory.record_failure(
+            raw_command=user_text,
+            tool_name=last.action_name,
+            error_message=f"User reported {last.app_name} did not open (running={running}, visible={bool(wins)}).",
+            recovery_action=f"relaunch:{last.app_name}",
+            resolved=False,
+        )
+        res = self.registry.execute("launch_application", {"app_name": last.app_name})
+        if res.status == CommandStatus.SUCCESS:
+            reply = f"Re-attempted launching {last.app_name}: {res.message}"
+        else:
+            reply = f"Diagnosis: {last.app_name} (`{last.target}`) could not be opened. {res.message}"
+        self._deliver_reply(reply, speak=speak)
+        self._record_turn(
+            user_text,
+            status="success" if res.status == CommandStatus.SUCCESS else "failed",
+            response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+            execution_source="oblique_ai",
+        )
+        return reply
+
     def _intent_to_command(self, intent: StructuredIntent) -> tuple[str, Dict[str, Any]]:
+        if intent.action == "maximize_window":
+            return "maximize_window", dict(intent.parameters)
+
+        if intent.action == "open_website_direct":
+            args = {"url": intent.parameters.get("url", "https://www.bing.com")}
+            if intent.browser:
+                args["browser"] = intent.browser
+            if intent.profile:
+                args["profile_name"] = intent.profile
+            return "open_website", args
+
+        if intent.target_category == "discovered_app":
+            return "launch_application", {"app_name": intent.target}
+
         if intent.action in {"search_pdfs", "search_documents"}:
             args = dict(intent.parameters)
             if intent.folder:
@@ -687,19 +912,19 @@ class Mehek:
 
         return "", {}
 
-    def _handle_pending_chrome_profile(
+    def _try_handle_pending_chrome_profile(
         self,
         *,
         user_text: str,
         turn_start: float,
         speak: bool,
         confirm_callback: Optional[ConfirmCallback],
-    ) -> str:
+    ) -> tuple[bool, str]:
         pending = self._pending_action
         assert pending is not None
 
         cleaned = " ".join((user_text or "").strip().split()).rstrip(".!")
-        if cleaned.lower() in {"cancel", "nevermind", "never mind", "stop", "abort"}:
+        if cleaned.lower() in {"cancel", "nevermind", "never mind", "stop", "stop that task", "cancel previous operation", "abort"}:
             self._pending_action = None
             reply = f"Cancelled pending {pending.action_name}."
             self.capture.record_interaction(
@@ -711,31 +936,44 @@ class Mehek:
                 status="skipped",
                 first_attempt_success=False,
                 response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
-                execution_source="deterministic_fast_path",
+                execution_source="oblique_ai",
             )
             self._deliver_reply(reply, speak=speak)
-            return reply
+            return True, reply
+
+        # 1. Check if user actually issued a NEW deterministic command (e.g. "Open PowerShell", "Find my latest PDF")
+        if self.fast_matcher.match(user_text) is not None:
+            self._pending_action = None
+            return False, ""
+
+        # 2. Check if user gave conversational feedback / frustration ("totally dumb you are") or a fuzzy command
+        nlu_probe = self.nlu.parse(user_text, user_name=self._user_label())
+        if nlu_probe.decision in {"reply", "execute", "clarify"}:
+            self._pending_action = None
+            return False, ""
 
         matched = self._match_pending_profile(cleaned, pending.available_profiles)
         if matched is None:
-            # Ambiguous or invalid selection: preserve pending action, do NOT call Gemini
+            # Ambiguous or invalid selection: preserve pending action, do NOT call Groq/Gemini
             available_labels = ", ".join(
-                f"{p.get('display_name', '')} ({p.get('directory', '')})"
-                for p in pending.available_profiles
+                f"{idx}. {p.get('display_name', '')} ({p.get('directory', '')})"
+                for idx, p in enumerate(pending.available_profiles, start=1)
             )
             reply = (
                 f"Could not uniquely match Chrome profile '{cleaned}'. "
-                f"Please choose one of: {available_labels}, or say 'cancel'."
+                f"Please choose by number or name ({available_labels}), or say 'cancel'."
             )
             self._deliver_reply(reply, speak=speak)
-            return reply
+            return True, reply
 
         resumed_args = dict(pending.arguments)
         resumed_args["profile_name"] = matched["directory"]
+        self.session_selected_profile = str(matched["directory"])
         resumed_action = pending.action_name
         self._pending_action = None
+        self._update_nlu_context_from_fast_match(resumed_action, resumed_args)
 
-        return self._execute_fast_path(
+        reply = self._execute_fast_path(
             user_text=user_text,
             action_name=resumed_action,
             arguments=resumed_args,
@@ -743,6 +981,7 @@ class Mehek:
             speak=speak,
             confirm_callback=confirm_callback,
         )
+        return True, reply
 
     @staticmethod
     def _match_pending_profile(
@@ -752,6 +991,12 @@ class Mehek:
         req = (selection or "").strip().lower()
         if not req or not available_profiles:
             return None
+
+        # 0. Numeric selection ("1", "2", ...)
+        if req.isdigit():
+            idx = int(req) - 1
+            if 0 <= idx < len(available_profiles):
+                return available_profiles[idx]
 
         # 1. Exact "Display Name (Directory)" match
         paren = [
@@ -835,6 +1080,22 @@ class Mehek:
                 execution_source=execution_source,
                 fallback_used=fallback_used,
             )
+
+            if cmd_result.status == CommandStatus.SUCCESS:
+                self.experience_memory.distill_cloud_experience(
+                    raw_command=user_text,
+                    tool_name=call.name,
+                    tool_args=call.args,
+                    source_provider=execution_source,
+                    result_summary=cmd_result.message,
+                    verified=True,
+                )
+            elif cmd_result.status == CommandStatus.FAILED:
+                self.experience_memory.record_failure(
+                    raw_command=user_text,
+                    tool_name=call.name,
+                    error_message=cmd_result.message,
+                )
 
         # Low-latency path: return deterministic confirmation directly without a second Gemini call
         if not needs_followup:

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, BrowserWindow, ipcMain, Menu } from "electron";
 import { ChildProcessWithoutNullStreams, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
@@ -261,13 +261,14 @@ function createWindow(): void {
   rendererReady = false;
   const windowIcon = resolveBrandingIcon();
   mainWindow = new BrowserWindow({
-    width: 1120,
-    height: 760,
+    width: 1180,
+    height: 780,
     minWidth: 860,
     minHeight: 600,
-    backgroundColor: "#0e1116",
+    backgroundColor: "#101319",
     title: "Only Mehek",
     icon: windowIcon,
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -275,6 +276,8 @@ function createWindow(): void {
       sandbox: true,
     },
   });
+  mainWindow.setMenuBarVisibility(false);
+  mainWindow.removeMenu();
 
   mainWindow.webContents.once("did-finish-load", () => {
     rendererReady = true;
@@ -311,7 +314,77 @@ ipcMain.handle("mehek:restart", () => {
   return { ok: true };
 });
 
+ipcMain.handle("mehek:windowAction", (_event, action: string) => {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { ok: false };
+  }
+  const wc = mainWindow.webContents;
+  switch (action) {
+    case "edit_undo":
+      wc.undo();
+      return { ok: true };
+    case "edit_redo":
+      wc.redo();
+      return { ok: true };
+    case "edit_cut":
+      wc.cut();
+      return { ok: true };
+    case "edit_copy":
+      wc.copy();
+      return { ok: true };
+    case "edit_paste":
+      wc.paste();
+      return { ok: true };
+    case "edit_select_all":
+      wc.selectAll();
+      return { ok: true };
+    case "zoom_in": {
+      const next = Math.min(1.6, Number((wc.getZoomFactor() + 0.1).toFixed(2)));
+      wc.setZoomFactor(next);
+      return { ok: true, zoom: next };
+    }
+    case "zoom_out": {
+      const next = Math.max(0.7, Number((wc.getZoomFactor() - 0.1).toFixed(2)));
+      wc.setZoomFactor(next);
+      return { ok: true, zoom: next };
+    }
+    case "zoom_reset":
+      wc.setZoomFactor(1.0);
+      return { ok: true, zoom: 1.0 };
+    case "toggle_fullscreen":
+      mainWindow.setFullScreen(!mainWindow.isFullScreen());
+      return { ok: true, fullscreen: mainWindow.isFullScreen() };
+    case "minimize":
+      mainWindow.minimize();
+      return { ok: true };
+    case "maximize_restore":
+      if (mainWindow.isMaximized()) {
+        mainWindow.unmaximize();
+      } else {
+        mainWindow.maximize();
+      }
+      return { ok: true, maximized: mainWindow.isMaximized() };
+    case "exit":
+      app.quit();
+      return { ok: true };
+    default:
+      return { ok: false };
+  }
+});
+
+ipcMain.handle("mehek:appInfo", () => ({
+  productName: "Only Mehek",
+  company: "Openroot Systems",
+  appVersion: app.getVersion(),
+  electronVersion: process.versions.electron,
+  chromeVersion: process.versions.chrome,
+  nodeVersion: process.versions.node,
+  platform: process.platform,
+  arch: process.arch,
+}));
+
 app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
   logInfo("Only Mehek application starting.");
   createWindow();
   startPythonBridge();

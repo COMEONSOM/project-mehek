@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from services.nlu.context import ConversationContextManager
+from services.nlu.conversational import LocalConversationalHandler
 from services.nlu.fuzzy import FuzzyCandidate, FuzzyMatcher
 from services.nlu.normalizer import TextNormalizer
 from services.nlu.registry import EntityRegistry
@@ -41,7 +42,11 @@ _CTX_OPEN_IN_PROVIDER_RE = re.compile(
     re.I,
 )
 _CTX_ACTUALLY_PROVIDER_RE = re.compile(
-    r"^(?:actually\s+)?(?:use|switch\s+to)\s+(?P<provider>google|bing|duckduckgo|ddg)(?:\s+instead)?$",
+    r"^(?:actually[,\s]+|no[,\s]+|i\s+said\s+)?(?:use|switch\s+to)?\s*(?P<provider>google|bing|duckduckgo|ddg)(?:\s+instead)?$",
+    re.I,
+)
+_NEGATED_BROWSER_RE = re.compile(
+    r"\bnot\s+(?:in\s+)?(?P<neg>chrome|edge|firefox)\b",
     re.I,
 )
 _CTX_USE_BROWSER_RE = re.compile(
@@ -76,6 +81,24 @@ _SENSITIVE_KEYWORDS_RE = re.compile(
     re.I,
 )
 
+# Execution inspection, recovery, and window management follow-ups
+_INSPECT_LAUNCH_RE = re.compile(
+    r"^(?:where\s+did\s+you\s+(?:launch|open|start)\s+(?:it|that)|where\s+is\s+it|which\s+(?:window|path|pid)|did\s+it\s+open)\??$",
+    re.I,
+)
+_RECOVER_LAUNCH_RE = re.compile(
+    r"^(?:it\s+did\s+not\s+open|it\s+didn'?t\s+open|nothing\s+opened|it\s+is\s+not\s+open|not\s+visible|try\s+opening\s+it\s+again)\.?$",
+    re.I,
+)
+_MAXIMIZE_WIN_RE = re.compile(
+    r"^(?:maximize\s+(?:it|that|the\s+window|window)|make\s+it\s+full\s*screen)\.?$",
+    re.I,
+)
+_BING_SOFTWARE_RE = re.compile(
+    r"^(?:use|open|launch|start)?\s*bing\s+(?:software|app|application|program)(?:\s+itself)?\.?$",
+    re.I,
+)
+
 
 @dataclass
 class StructuredIntent:
@@ -91,7 +114,7 @@ class StructuredIntent:
 
 @dataclass
 class UnderstandingResult:
-    decision: str  # "execute" | "clarify" | "fallback_ai"
+    decision: str  # "execute" | "clarify" | "reply" | "fallback_ai"
     original_input: str
     normalized_input: str
     intent: Optional[StructuredIntent] = None
@@ -101,6 +124,8 @@ class UnderstandingResult:
     context_used: bool = False
     parsing_latency_ms: float = 0.0
     clarification_message: str = ""
+    reply_message: str = ""
+    clears_pending: bool = False
     candidates: List[FuzzyCandidate] = field(default_factory=list)
 
 
@@ -117,13 +142,15 @@ class CommandUnderstandingEngine:
         normalizer: Optional[TextNormalizer] = None,
         fuzzy: Optional[FuzzyMatcher] = None,
         context_manager: Optional[ConversationContextManager] = None,
+        conversational: Optional[LocalConversationalHandler] = None,
     ) -> None:
         self.registry = registry or EntityRegistry()
         self.normalizer = normalizer or TextNormalizer()
         self.fuzzy = fuzzy or FuzzyMatcher()
         self.context_manager = context_manager or ConversationContextManager()
+        self.conversational = conversational or LocalConversationalHandler()
 
-    def parse(self, text: str) -> UnderstandingResult:
+    def parse(self, text: str, *, user_name: str = "") -> UnderstandingResult:
         t0 = time.perf_counter()
         norm = self.normalizer.normalize(text)
         cleaned = norm.normalized
@@ -132,6 +159,74 @@ class CommandUnderstandingEngine:
                 decision="fallback_ai",
                 original_input=norm.original,
                 normalized_input="",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        # 0. Local conversational / frustration handling (zero AI calls)
+        conv = self.conversational.match(cleaned, user_name=user_name)
+        if conv is not None:
+            return UnderstandingResult(
+                decision="reply",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                confidence=1.0,
+                matched_entity=conv.kind,
+                reply_message=conv.reply,
+                clears_pending=conv.clears_pending,
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        # 0b. Execution inspection, recovery, and window-control follow-ups
+        if _INSPECT_LAUNCH_RE.match(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="inspect_last_launch", target="last_launch"),
+                confidence=1.0,
+                matched_entity="inspect_last_launch",
+                context_used=True,
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _RECOVER_LAUNCH_RE.match(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="recover_failed_launch", target="last_launch"),
+                confidence=1.0,
+                matched_entity="recover_failed_launch",
+                context_used=True,
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _MAXIMIZE_WIN_RE.match(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="maximize_window", target="last_launch"),
+                confidence=1.0,
+                matched_entity="maximize_window",
+                context_used=True,
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        # 0c. Bing software disambiguation ("Use Bing software itself")
+        if _BING_SOFTWARE_RE.match(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(
+                    action="open_website_direct",
+                    target="bing",
+                    target_category="website",
+                    browser="chrome",
+                    parameters={"url": "https://www.bing.com", "note": "Bing is a web search service rather than a standalone desktop application."},
+                ),
+                confidence=0.98,
+                matched_entity="bing",
+                matched_alias="bing software",
                 parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
@@ -231,6 +326,33 @@ class CommandUnderstandingEngine:
                         parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
                     )
 
+            # 3b. Dynamic Windows Application Discovery fallback (e.g. "Open Kdenlive")
+            if has_open_verb and candidate_str:
+                try:
+                    from services.automation.app_discovery import get_app_discovery
+
+                    discovered = get_app_discovery().resolve_or_discover(candidate_str)
+                    if discovered is not None:
+                        return UnderstandingResult(
+                            decision="execute",
+                            original_input=norm.original,
+                            normalized_input=cleaned,
+                            intent=StructuredIntent(
+                                action="open",
+                                target=discovered.display_name,
+                                target_category="discovered_app",
+                                browser=browser,
+                                profile=profile,
+                                parameters={"launch_target": discovered.launch_target},
+                            ),
+                            confidence=0.95,
+                            matched_entity=discovered.application_id,
+                            matched_alias=discovered.display_name.lower(),
+                            parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                except Exception:
+                    pass
+
         return UnderstandingResult(
             decision="fallback_ai",
             original_input=norm.original,
@@ -247,6 +369,57 @@ class CommandUnderstandingEngine:
         ctx = self.context_manager.get()
         if ctx is None:
             return None
+
+        # 0. Negated browser modifier, e.g. "open in bing not in chrome" or "not chrome, use edge"
+        m_neg = _NEGATED_BROWSER_RE.search(cleaned)
+        if m_neg and ctx.last_target:
+            neg_browser = m_neg.group("neg").strip().lower()
+            stripped = (cleaned[: m_neg.start()] + " " + cleaned[m_neg.end() :]).strip(" ,")
+            _, _, alt_browser, alt_provider = self._extract_modifiers(stripped)
+            chosen_provider = alt_provider or ctx.last_search_provider
+            if alt_browser and alt_browser != neg_browser:
+                intent = StructuredIntent(
+                    action="search" if chosen_provider else (ctx.last_action or "open"),
+                    target=ctx.last_target,
+                    target_category=ctx.last_target_category,
+                    browser=alt_browser,
+                    search_provider=chosen_provider,
+                    profile=None if alt_browser != "chrome" else ctx.last_profile,
+                )
+                return UnderstandingResult(
+                    decision="execute",
+                    original_input=original,
+                    normalized_input=cleaned,
+                    intent=intent,
+                    confidence=1.0,
+                    matched_entity=ctx.last_target,
+                    context_used=True,
+                    parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            # No alternative browser named -> ask concise browser clarification (never ask for Chrome profile!)
+            if chosen_provider:
+                self.context_manager.update(
+                    action="search",
+                    target=ctx.last_target,
+                    target_category=ctx.last_target_category,
+                    browser=ctx.last_browser,
+                    search_provider=chosen_provider,
+                    profile=ctx.last_profile,
+                )
+            prov_note = f" in {chosen_provider.capitalize()}" if chosen_provider else ""
+            return UnderstandingResult(
+                decision="clarify",
+                original_input=original,
+                normalized_input=cleaned,
+                confidence=0.9,
+                matched_entity=ctx.last_target,
+                context_used=True,
+                clarification_message=(
+                    f"I'll open {ctx.last_target}{prov_note}. Which browser would you like to use "
+                    f"instead of {neg_browser.capitalize()} (for example, Edge)?"
+                ),
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         # 1. "Open in Bing" / "Search in Bing"
         m_prov = _CTX_OPEN_IN_PROVIDER_RE.match(cleaned) or _CTX_ACTUALLY_PROVIDER_RE.match(cleaned)

@@ -767,4 +767,111 @@ def build_default_registry() -> CommandRegistry:
         needs_followup_reasoning=True,
     )
 
+    from services.automation.app_discovery import get_app_discovery
+    from services.automation.execution_verifier import (
+        find_windows,
+        get_execution_ledger,
+        is_pid_running,
+        maximize_window as _maximize_win,
+    )
+
+    def _discover_app_handler(args: Dict[str, Any]) -> CommandResult:
+        name = str(args.get("app_name", "")).strip()
+        engine = get_app_discovery()
+        if not name:
+            apps = engine.discover_all(save=True)
+            return CommandResult(
+                status=CommandStatus.SUCCESS,
+                message=f"Discovered {len(apps)} installed applications.",
+                data={"count": len(apps)},
+            )
+        rec = engine.resolve_or_discover(name)
+        if rec is None:
+            return CommandResult(
+                status=CommandStatus.FAILED,
+                message=f"Could not discover '{name}' on this system.",
+            )
+        return CommandResult(
+            status=CommandStatus.SUCCESS,
+            message=f"Found {rec.display_name} at {rec.launch_target} (source: {rec.discovery_source}).",
+            data=rec.to_dict(),
+        )
+
+    def _verify_app_handler(args: Dict[str, Any]) -> CommandResult:
+        ledger = get_execution_ledger()
+        last = ledger.last_launch
+        pid = args.get("pid") or (last.pid if last else None)
+        app_name = str(args.get("app_name") or (last.app_name if last else "")).strip()
+        running = is_pid_running(int(pid)) if pid else False
+        wins = find_windows(pid=int(pid) if pid else None, title_hint=app_name or None)
+        if running or wins:
+            title = wins[0].title if wins else None
+            return CommandResult(
+                status=CommandStatus.SUCCESS,
+                message=f"{app_name or 'Application'} is running"
+                + (f" (PID {pid})" if pid else "")
+                + (f" with window '{title}'." if title else "."),
+                data={"running": True, "pid": pid, "window_title": title, "window_visible": bool(wins)},
+            )
+        return CommandResult(
+            status=CommandStatus.FAILED,
+            message=f"No active process or visible window found for {app_name or 'the last launched application'}.",
+            data={"running": False, "pid": pid},
+        )
+
+    def _maximize_window_handler(args: Dict[str, Any]) -> CommandResult:
+        ledger = get_execution_ledger()
+        last = ledger.last_launch
+        title_hint = str(args.get("title_hint") or (last.app_name if last else "")).strip() or None
+        pid = args.get("pid") or (last.pid if last else None)
+        return _wrap_desktop_result(_maximize_win(pid=int(pid) if pid else None, title_hint=title_hint))
+
+    def _inspect_window_handler(args: Dict[str, Any]) -> CommandResult:
+        title_hint = str(args.get("title_hint", "")).strip() or None
+        pid = args.get("pid")
+        wins = find_windows(pid=int(pid) if pid else None, title_hint=title_hint)
+        return CommandResult(
+            status=CommandStatus.SUCCESS,
+            message=f"Found {len(wins)} matching visible window(s).",
+            data={"windows": [{"hwnd": w.hwnd, "pid": w.pid, "title": w.title} for w in wins]},
+        )
+
+    registry.register(
+        "discover_application",
+        _discover_app_handler,
+        description="Discover installed Windows applications or resolve a specific app's launch target.",
+        parameters_schema={"type": "OBJECT", "properties": {"app_name": {"type": "STRING"}}},
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "verify_application",
+        _verify_app_handler,
+        description="Verify whether a launched application process and visible window are running.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"app_name": {"type": "STRING"}, "pid": {"type": "INTEGER"}},
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "maximize_window",
+        _maximize_window_handler,
+        description="Maximize and focus a visible application window.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"title_hint": {"type": "STRING"}, "pid": {"type": "INTEGER"}},
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "inspect_window",
+        _inspect_window_handler,
+        description="Inspect visible top-level windows by PID or title hint.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"title_hint": {"type": "STRING"}, "pid": {"type": "INTEGER"}},
+        },
+        needs_followup_reasoning=False,
+    )
+
     return registry

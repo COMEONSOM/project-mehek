@@ -58,8 +58,10 @@ class ProfileMemory:
             if storage_path
             else settings.data_root / "memory" / "profile.json"
         )
+        self.history_path = self.storage_path.with_name("profile_superseded.json")
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
         self._data: dict[str, ProfileRecord] = self._load()
+        self._superseded: list[dict[str, Any]] = self._load_superseded()
 
     def _normalize_key(self, key: str) -> str:
         k = str(key or "").strip().lower()
@@ -117,6 +119,27 @@ class ProfileMemory:
         rec = self._data.get(self._normalize_key(key))
         return rec.value if rec and rec.value is not None else default
 
+    def _load_superseded(self) -> list[dict[str, Any]]:
+        if not self.history_path.exists():
+            return []
+        try:
+            raw = json.loads(self.history_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    def _save_superseded(self) -> None:
+        try:
+            self.history_path.write_text(
+                json.dumps(self._superseded[-200:], indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def get_superseded_history(self) -> list[dict[str, Any]]:
+        return list(self._superseded)
+
     def update(self, facts: dict[str, Any], *, force: bool = False, source: str = "") -> dict[str, Any]:
         for key, value in (facts or {}).items():
             if value is None:
@@ -127,6 +150,18 @@ class ProfileMemory:
 
             if existing and existing.locked and not force:
                 continue
+
+            if existing and str(existing.value) != str(value):
+                self._superseded.append(
+                    {
+                        "key": key,
+                        "previous_value": existing.value,
+                        "new_value": value,
+                        "superseded_at": self._now_iso(),
+                        "source": source,
+                    }
+                )
+                self._save_superseded()
 
             locked = key in self.AUTHORITATIVE_KEYS or bool(existing.locked if existing else False)
 

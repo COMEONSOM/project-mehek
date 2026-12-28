@@ -20,8 +20,11 @@ try:
         load_dotenv(_explicit_env)
     else:
         _appdata_env = Path(os.environ.get("APPDATA", "")) / "Mehek" / ".env"
-        if _appdata_env.exists():
-            load_dotenv(_appdata_env)
+        try:
+            if _appdata_env.exists():
+                load_dotenv(_appdata_env)
+        except OSError:
+            pass
         load_dotenv()
 except ImportError:
     pass  # dotenv is optional; values can come from real env vars
@@ -97,6 +100,62 @@ class Settings:
     def groq_timeout_seconds(self) -> float:
         return float(os.getenv("GROQ_TIMEOUT_SECONDS", "25"))
 
+    @property
+    def groq_chat_models(self) -> list[str]:
+        raw = os.getenv(
+            "GROQ_CHAT_MODELS",
+            "openai/gpt-oss-20b,qwen/qwen3.8-27b,openai/gpt-oss-120b",
+        )
+        models = [m.strip() for m in raw.split(",") if m.strip()]
+        primary = os.getenv("GROQ_MODEL", "").strip()
+        if primary and primary not in models:
+            models.insert(0, primary)
+        return models or ["openai/gpt-oss-20b"]
+
+    @property
+    def groq_model_general(self) -> str:
+        return os.getenv("GROQ_MODEL_GENERAL", "").strip() or "openai/gpt-oss-20b"
+
+    @property
+    def groq_model_multilingual(self) -> str:
+        return os.getenv("GROQ_MODEL_MULTILINGUAL", "").strip() or "qwen/qwen3.8-27b"
+
+    @property
+    def groq_model_complex(self) -> str:
+        return os.getenv("GROQ_MODEL_COMPLEX", "").strip() or "openai/gpt-oss-120b"
+
+    @property
+    def groq_prompt_guard_enabled(self) -> bool:
+        return os.getenv("GROQ_PROMPT_GUARD_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_prompt_guard_model(self) -> str:
+        return os.getenv("GROQ_PROMPT_GUARD_MODEL", "meta-llama/llama-prompt-guard-2-86m").strip()
+
+    @property
+    def groq_enable_model_discovery(self) -> bool:
+        return os.getenv("GROQ_ENABLE_MODEL_DISCOVERY", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_enable_multi_model_routing(self) -> bool:
+        return os.getenv("GROQ_ENABLE_MULTI_MODEL_ROUTING", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_enable_quota_aware_routing(self) -> bool:
+        return os.getenv("GROQ_ENABLE_QUOTA_AWARE_ROUTING", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def groq_model_selection_policy(self) -> str:
+        return os.getenv("GROQ_MODEL_SELECTION_POLICY", "capability_and_quota").strip().lower()
+
+    @property
+    def groq_per_model_rpm_soft_limit(self) -> int:
+        return max(1, int(os.getenv("GROQ_PER_MODEL_RPM_SOFT_LIMIT", "8")))
+
+    @property
+    def groq_per_model_rpd_soft_limit(self) -> int:
+        return max(1, int(os.getenv("GROQ_PER_MODEL_RPD_SOFT_LIMIT", "80")))
+
     # ── Multi-Engine AI & Zero-Cost Protection ────────────────────────────────
 
     @property
@@ -108,12 +167,21 @@ class Settings:
         return os.getenv("AI_FALLBACK_PROVIDER", "ollama").strip().lower()
 
     @property
+    def operation_mode(self) -> str:
+        raw = os.getenv("MEHEK_OPERATION_MODE", "adaptive").strip().lower()
+        return raw if raw in {"internet", "private", "adaptive"} else "adaptive"
+
+    @property
+    def ollama_enabled(self) -> bool:
+        return os.getenv("OLLAMA_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
     def local_fallback_enabled(self) -> bool:
-        return os.getenv("LOCAL_FALLBACK_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+        return os.getenv("LOCAL_FALLBACK_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
     @property
     def ollama_base_url(self) -> str:
-        return os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/")
+        return os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
 
     @property
     def ollama_model(self) -> str:

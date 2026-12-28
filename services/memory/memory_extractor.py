@@ -45,21 +45,31 @@ _CHROMA_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _CORRECTION_HINTS = re.compile(
-    r"\b(actually|no\b|i mean|sorry|correction|rather|not\s+that|instead)\b",
+    r"\b(actually|no\b|i mean|sorry|correction|rather|not\s+that|instead|correct\s+spelling|not\s+[a-z]{2,})\b",
     re.I,
 )
 
-_NAME_PATTERNS = [
-    re.compile(r"\bmy name is (?P<val>[^.!?\n]{2,80})", re.I),
-    re.compile(r"\bcall me (?P<val>[^.!?\n]{2,80})", re.I),
-    re.compile(r"\bi'?m (?P<val>[^.!?\n]{2,80})", re.I),
-    re.compile(r"\bi am (?P<val>[^.!?\n]{2,80})", re.I),
+_FULL_NAME_PATTERNS = [
+    re.compile(r"\bmy\s+(?:full\s+)?name\s+is\s+(?!not\b)(?P<val>[^.!?\n]{2,80})", re.I),
+    re.compile(r"\bi'?m\s+(?!not\b)(?P<val>[^.!?\n]{2,80})", re.I),
+    re.compile(r"\bi\s+am\s+(?!not\b)(?P<val>[^.!?\n]{2,80})", re.I),
+]
+
+_NICKNAME_PATTERNS = [
+    re.compile(r"\b(?:you\s+can\s+)?call\s+me\s+(?P<val>[^.!?\n]{2,50})", re.I),
+    re.compile(r"\bmy\s+(?:nickname|preferred\s+name)\s+is\s+(?P<val>[^.!?\n]{2,50})", re.I),
 ]
 
 _PRONUNCIATION_PATTERNS = [
-    re.compile(r"\bpronounce(?: it)? (?P<val>[^.!?\n]{2,80})", re.I),
-    re.compile(r"\bspelled (?P<val>[^.!?\n]{2,80})", re.I),
+    re.compile(r"\b(?:the\s+)?correct\s+spelling\s+is\s+(?P<val>[^.!?\n]{2,80})", re.I),
+    re.compile(r"\bpronounce(?: it)?\s+(?P<val>[^.!?\n]{2,80})", re.I),
+    re.compile(r"\bspelled\s+(?P<val>[^.!?\n]{2,80})", re.I),
 ]
+
+_SENSITIVE_VALUE_RE = re.compile(
+    r"(gsk_[A-Za-z0-9_]+|AIza[A-Za-z0-9_\-]+|sk-[A-Za-z0-9_\-]+|password\s*[:=]?\s*\S+|api[_\s]?key)",
+    re.I,
+)
 
 _NAME_BLACKLIST = {
     "feeling",
@@ -156,19 +166,35 @@ class MemoryExtractor:
     # ------------------------------------------------------------------ #
 
     def _extract_profile_updates(self, text: str) -> dict[str, Any]:
+        if _SENSITIVE_VALUE_RE.search(text):
+            return {}
         updates: dict[str, Any] = {}
 
-        name_val = self._first_match(_NAME_PATTERNS, text)
-        if name_val:
-            cleaned = self._clean_value(name_val)
-            if self._looks_like_name(cleaned):
-                updates["name"] = cleaned
+        # Extract full name (strip trailing ', not <old>' or 'instead of <old>')
+        for pattern in _FULL_NAME_PATTERNS:
+            for m in pattern.finditer(text):
+                raw_val = m.group("val")
+                raw_val = re.split(r",?\s+\b(?:not|instead\s+of)\b", raw_val, maxsplit=1, flags=re.I)[0]
+                cleaned = self._clean_value(raw_val)
+                if self._looks_like_name(cleaned):
+                    updates["name"] = cleaned
+                    break
+            if "name" in updates:
+                break
+
+        # Extract preferred name / nickname independently
+        nick_val = self._first_match(_NICKNAME_PATTERNS, text)
+        if nick_val:
+            nick_val = re.split(r",?\s+\b(?:not|instead\s+of)\b", nick_val, maxsplit=1, flags=re.I)[0]
+            cleaned_nick = self._clean_value(nick_val)
+            if self._looks_like_name(cleaned_nick):
+                updates["nickname"] = cleaned_nick
 
         pron_val = self._first_match(_PRONUNCIATION_PATTERNS, text)
         if pron_val:
             cleaned = self._clean_value(pron_val)
             if cleaned:
-                updates["preferred_pronunciation"] = cleaned
+                updates["preferred_spelling"] = cleaned
 
         color = self._match_simple_color(text)
         if color:

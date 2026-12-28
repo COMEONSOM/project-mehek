@@ -44,7 +44,7 @@ describe("Mehek Desktop Dual-Mode UI", () => {
     });
     expect(screen.getByTestId("system-status")).toHaveTextContent("ONLINE");
     expect(sentCommands.some((c) => c.type === "command" && c.text === "Open Chrome" && typeof c.id === "string")).toBe(true);
-    expect(screen.getByText("Open Chrome")).toBeInTheDocument();
+    expect(screen.getAllByText("Open Chrome").length).toBeGreaterThanOrEqual(1);
 
     act(() => {
       eventListener?.({ type: "assistant_response", id: "r1", text: "Opened Chrome.", mode: "text" });
@@ -55,7 +55,7 @@ describe("Mehek Desktop Dual-Mode UI", () => {
     // Switch to Voice Mode — conversation history stays visible
     fireEvent.click(screen.getByText("[ VOICE MODE ]"));
     expect(screen.getByTestId("voice-panel")).toBeInTheDocument();
-    expect(screen.getByText("Open Chrome")).toBeInTheDocument();
+    expect(screen.getAllByText("Open Chrome").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Opened Chrome.")).toBeInTheDocument();
   });
 
@@ -124,5 +124,119 @@ describe("Mehek Desktop Dual-Mode UI", () => {
     // Preserved in Voice Mode too
     fireEvent.click(screen.getByText("[ VOICE MODE ]"));
     expect(screen.getByTestId("provider-status")).toHaveTextContent("Gemini is running");
+  });
+
+  it("renders the System Intelligence Monitor modules and separates runtime from execution state", () => {
+    render(<App />);
+    const monitor = screen.getByTestId("intel-monitor");
+    expect(monitor).toBeInTheDocument();
+    expect(screen.getByText("SYSTEM INTELLIGENCE")).toBeInTheDocument();
+    expect(screen.getByText("MODULE A · SYSTEM RUNTIME")).toBeInTheDocument();
+    expect(screen.getByText("MODULE B · ACTIVE ENGINE")).toBeInTheDocument();
+    expect(screen.getByText("MODULE C · EXECUTION STATE")).toBeInTheDocument();
+    expect(screen.getByText("MODULE D · CURRENT TASK")).toBeInTheDocument();
+    expect(screen.getByText("MODULE E · INTELLIGENCE ROUTING")).toBeInTheDocument();
+    expect(screen.getByText("MODULE F · PERFORMANCE METRICS")).toBeInTheDocument();
+    expect(screen.getByText("MODULE G · VOICE SUBSYSTEM")).toBeInTheDocument();
+
+    // Old top-header combined ONLINE · COMPLETED capsule must not exist
+    expect(screen.queryByText(/ONLINE · COMPLETED/i)).not.toBeInTheDocument();
+
+    act(() => {
+      eventListener?.({ type: "ready", voice_state: "idle" });
+      eventListener?.({ type: "execution_status", status: "executing" });
+    });
+    expect(screen.getByTestId("system-status")).toHaveTextContent("ONLINE");
+    expect(screen.getByTestId("execution-state")).toHaveTextContent("EXECUTING");
+  });
+
+  it("reorganizes Settings into 9 modular sections, removes top Voice Setup button, and centralizes Voice & Speech", () => {
+    render(<App />);
+    // Standalone Voice Setup button must not appear in the main header
+    expect(screen.queryByText("Voice Setup")).not.toBeInTheDocument();
+
+    act(() => {
+      eventListener?.({
+        type: "bridge_state",
+        user_label: "somu",
+        tts: {
+          selected_voice_id: "piper:libritts:4",
+          selected_voice: "Mehek — Soft & Natural",
+          voices: [
+            {
+              id: "piper:libritts:4",
+              name: "Mehek — Soft & Natural",
+              language: "en-US",
+              engine: "piper",
+              gender: "Female",
+              style: "Soft & Natural Female",
+              offline: true,
+            },
+            {
+              id: "sapi5:TTS_MS_EN-US_ZIRA_11.0",
+              name: "Microsoft Zira Desktop",
+              language: "en-US",
+              engine: "sapi5",
+              gender: "Female",
+              style: "Professional Female",
+              offline: true,
+            },
+          ],
+          rate: 0,
+          volume: 100,
+          english_available: true,
+          bengali_available: false,
+          bengali_note: "No offline Bengali TTS voice installed.",
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByText("Settings"));
+    expect(screen.getByTestId("settings-centre")).toBeInTheDocument();
+
+    for (const label of [
+      "GENERAL",
+      "APPLICATION CONTROLS",
+      "VOICE & SPEECH",
+      "AI & PROVIDERS",
+      "BROWSER & PROFILES",
+      "AUTOMATION & PERMISSIONS",
+      "MEMORY & PERSONALIZATION",
+      "PRIVACY & DATA",
+      "ABOUT & UPDATES",
+    ]) {
+      expect(screen.getAllByText(label).length).toBeGreaterThanOrEqual(1);
+    }
+
+    // Navigate to APPLICATION CONTROLS
+    fireEvent.click(screen.getByText("APPLICATION CONTROLS"));
+    expect(screen.getByText("A. FILE & SESSION")).toBeInTheDocument();
+    expect(screen.getByText("Exit Only Mehek")).toBeInTheDocument();
+
+    // Navigate to VOICE & SPEECH (consolidated Voice Setup + Voice & Personality)
+    fireEvent.click(screen.getByText("VOICE & SPEECH"));
+    expect(screen.getByText("VOICE & PERSONALITY")).toBeInTheDocument();
+    expect(screen.getByText("Run Automated Voice Setup")).toBeInTheDocument();
+    expect(screen.getByText("Mehek — Soft & Natural")).toBeInTheDocument();
+    expect(screen.getByText("Microsoft Zira Desktop")).toBeInTheDocument();
+
+    const previewBtns = screen.getAllByText("Preview");
+    fireEvent.click(previewBtns[1]);
+    expect(sentCommands).toContainEqual({
+      type: "tts_preview",
+      voice_id: "sapi5:TTS_MS_EN-US_ZIRA_11.0",
+      text: "Hello Somu, I am Mehek. How can I help you today?",
+    });
+
+    fireEvent.click(screen.getByText("Select"));
+    expect(sentCommands.some((c) => c.type === "tts_config" && c.voice_id === "sapi5:TTS_MS_EN-US_ZIRA_11.0")).toBe(true);
+
+    // Navigate to AI & PROVIDERS and switch Operating Mode to PRIVATE MODE
+    fireEvent.click(screen.getByText("AI & PROVIDERS"));
+    expect(screen.getByText("INTERNET MODE")).toBeInTheDocument();
+    expect(screen.getByText("PRIVATE MODE")).toBeInTheDocument();
+    expect(screen.getAllByText("ADAPTIVE MODE").length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByText("PRIVATE MODE"));
+    expect(sentCommands).toContainEqual({ type: "set_operating_mode", mode: "private" });
   });
 });

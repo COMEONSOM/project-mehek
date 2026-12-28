@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   Check,
   Copy,
   Mic,
@@ -9,17 +10,22 @@ import {
   Send,
   Settings,
   Square,
-  Volume2,
   VolumeX,
-  Wrench,
 } from "lucide-react";
 import type {
   InteractionMode,
+  SettingsSnapshot,
   TTSVoiceInfo,
   TerminalEntry,
   VoiceSetupReport,
   VoiceState,
 } from "./types";
+import {
+  SystemIntelligenceMonitor,
+  type ProviderStatusInfo,
+  type SessionMetrics,
+} from "./components/SystemIntelligenceMonitor";
+import { SettingsCentre } from "./components/SettingsCentre";
 import mehekIcon from "../assets/branding/only-mehek-original.png";
 
 const MODE_STORAGE_KEY = "mehek_interaction_mode";
@@ -40,11 +46,18 @@ export function App() {
     "starting"
   );
   const [execStatus, setExecStatus] = useState<string>("idle");
-  const [providerStatus, setProviderStatus] = useState<{
-    provider: string;
-    state: string;
-    message: string;
-  } | null>(null);
+  const [providerStatus, setProviderStatus] = useState<ProviderStatusInfo | null>(null);
+  const [showMonitor, setShowMonitor] = useState<boolean>(true);
+  const [currentTask, setCurrentTask] = useState<string>("");
+  const [routeTrace, setRouteTrace] = useState<string[]>([]);
+  const [metrics, setMetrics] = useState<SessionMetrics>({
+    totalCommands: 0,
+    obliqueHandled: 0,
+    cloudHandled: 0,
+    apiAvoided: 0,
+    lastLatencyMs: null,
+  });
+  const cmdStartRef = useRef<number | null>(null);
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [voiceDetail, setVoiceDetail] = useState<string>("");
   const [audioLevel, setAudioLevel] = useState<number>(0);
@@ -58,11 +71,13 @@ export function App() {
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Settings & Setup Wizard
+  // Settings Centre
   const [showSettings, setShowSettings] = useState<boolean>(false);
-  const [showWizard, setShowWizard] = useState<boolean>(false);
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [voices, setVoices] = useState<TTSVoiceInfo[]>([]);
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>("");
   const [selectedVoice, setSelectedVoice] = useState<string>("");
+  const [autoLangRouting, setAutoLangRouting] = useState<boolean>(true);
   const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
   const [speechVolume, setSpeechVolume] = useState<number>(100);
   const [bengaliNote, setBengaliNote] = useState<string>("");
@@ -155,11 +170,33 @@ export function App() {
         if (typeof event.user_label === "string" && event.user_label && event.user_label !== "you") {
           setUserLabel(event.user_label);
         }
+        if (event.settings_snapshot && typeof event.settings_snapshot === "object") {
+          setSettingsSnapshot(event.settings_snapshot as SettingsSnapshot);
+        }
         const tts = event.tts as VoiceSetupReport["tts_capabilities"] | undefined;
         if (tts) {
           setVoices(tts.voices || []);
+          setSelectedVoiceId(tts.selected_voice_id || "");
           setSelectedVoice(tts.selected_voice || "");
           setBengaliNote(tts.bengali_note || "");
+          if (typeof tts.speed === "number") setSpeechSpeed(tts.speed);
+          if (typeof tts.volume === "number") setSpeechVolume(tts.volume);
+          if (typeof tts.enabled === "boolean") setTtsEnabled(tts.enabled);
+          if (typeof tts.language === "string" && tts.language) setLanguage(tts.language);
+          if (typeof tts.auto_language_routing === "boolean") {
+            setAutoLangRouting(tts.auto_language_routing);
+          }
+        }
+      } else if (type === "operating_mode_updated") {
+        if (event.settings_snapshot && typeof event.settings_snapshot === "object") {
+          setSettingsSnapshot(event.settings_snapshot as SettingsSnapshot);
+        }
+      } else if (type === "tts_config_updated") {
+        const tts = event.tts as VoiceSetupReport["tts_capabilities"] | undefined;
+        if (tts) {
+          setVoices(tts.voices || []);
+          setSelectedVoiceId(tts.selected_voice_id || "");
+          setSelectedVoice(tts.selected_voice || "");
         }
       } else if (type === "voice_state") {
         setVoiceState((event.state as VoiceState) || "idle");
@@ -194,15 +231,38 @@ export function App() {
         const respMode = event.mode === "voice" ? "voice" : "text";
         if (text) {
           appendEntry("assistant", text, respMode, "Mehek");
+          if (cmdStartRef.current !== null) {
+            const elapsed = Math.round(performance.now() - cmdStartRef.current);
+            cmdStartRef.current = null;
+            setMetrics((prev) => ({ ...prev, lastLatencyMs: elapsed }));
+          }
         }
       } else if (type === "execution_status") {
         setExecStatus(String(event.status || "idle"));
       } else if (type === "provider_status") {
-        setProviderStatus({
-          provider: String(event.provider || ""),
-          state: String(event.state || "running"),
-          message: String(event.message || ""),
+        const prov = String(event.provider || "");
+        const st = String(event.state || "running");
+        const msg = String(event.message || "");
+        setProviderStatus({ provider: prov, state: st, message: msg });
+        const label = `${prov.toUpperCase()} (${st.toUpperCase()})`;
+        setRouteTrace((prev) => {
+          if (st === "running" && prov === "oblique_ai") {
+            return [label];
+          }
+          if (prev[prev.length - 1] === label) return prev;
+          return [...prev, label];
         });
+        if (st === "completed") {
+          setMetrics((prev) => {
+            const isOblique = prov === "oblique_ai";
+            return {
+              ...prev,
+              obliqueHandled: prev.obliqueHandled + (isOblique ? 1 : 0),
+              apiAvoided: prev.apiAvoided + (isOblique ? 1 : 0),
+              cloudHandled: prev.cloudHandled + (isOblique ? 0 : 1),
+            };
+          });
+        }
       } else if (type === "mic_status") {
         setMuted(Boolean(event.muted));
       } else if (type === "setup_progress") {
@@ -241,6 +301,10 @@ export function App() {
     if (!trimmed) return;
     reqCounterRef.current += 1;
     const reqId = `req-${Date.now()}-${reqCounterRef.current}`;
+    cmdStartRef.current = performance.now();
+    setCurrentTask(trimmed);
+    setRouteTrace([]);
+    setMetrics((prev) => ({ ...prev, totalCommands: prev.totalCommands + 1 }));
     appendEntry("user", trimmed, "text", userLabel);
     setCmdHistory((prev) => [trimmed, ...prev.slice(0, 49)]);
     setHistoryIdx(-1);
@@ -283,16 +347,29 @@ export function App() {
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const applyTtsSettings = () => {
+  const handleExportConversation = () => {
+    const blob = new Blob([JSON.stringify(entries, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `only-mehek-conversation-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const selectVoiceOption = (voice: TTSVoiceInfo) => {
+    setSelectedVoiceId(voice.id);
+    setSelectedVoice(voice.name);
     sendCommand({
       type: "tts_config",
-      voice_name: selectedVoice,
+      voice_id: voice.id,
+      voice_name: voice.name,
       speed: speechSpeed,
       volume: speechVolume,
       enabled: ttsEnabled,
+      language,
+      auto_language_routing: autoLangRouting,
     });
-    sendCommand({ type: "language_set", language });
-    setShowSettings(false);
   };
 
   const waveHeights = [0.45, 0.8, 1.0, 0.7, 0.9, 0.55, 0.75, 0.4];
@@ -302,21 +379,10 @@ export function App() {
       <header className="top-bar">
         <div className="brand-block">
           <img src={mehekIcon} alt="Mehek official icon" className="brand-logo" />
-          <span className="brand-title">MEHEK</span>
-          <span className="status-pill" data-testid="system-status">
-            <span className={`status-dot ${backendStatus}`} />
-            {backendStatus === "ready"
-              ? `ONLINE · ${execStatus.toUpperCase()}`
-              : backendStatus.toUpperCase()}
-          </span>
-          {providerStatus && (
-            <span
-              className={`provider-pill ${providerStatus.state}`}
-              data-testid="provider-status"
-            >
-              {providerStatus.message}
-            </span>
-          )}
+          <div className="brand-wordmark">
+            <span className="brand-title">ONLY MEHEK</span>
+            <span className="brand-org">OPENROOT SYSTEMS</span>
+          </div>
           {(backendStatus === "crashed" || backendStatus === "error") && (
             <button
               className="icon-btn danger"
@@ -347,13 +413,11 @@ export function App() {
         <div className="top-actions">
           <button
             type="button"
-            className="icon-btn"
-            onClick={() => {
-              setShowWizard(true);
-              sendCommand({ type: "setup_inspect" });
-            }}
+            className={`icon-btn ${showMonitor ? "mint" : ""}`}
+            onClick={() => setShowMonitor((v) => !v)}
+            title="Toggle System Intelligence Monitor"
           >
-            <Wrench size={14} /> Voice Setup
+            <Activity size={14} /> Monitor
           </button>
           <button
             type="button"
@@ -368,38 +432,43 @@ export function App() {
         </div>
       </header>
 
-      <main className="terminal-panel" aria-label="Shared Conversation Terminal">
-        {entries.length === 0 ? (
-          <div className="terminal-empty">
-            Mehek terminal ready. Switch freely between Text Mode and Voice Mode — conversation
-            history and pending actions stay intact. (Ctrl+L to clear output)
-          </div>
-        ) : (
-          entries.map((entry) => (
-            <div key={entry.id} className="terminal-entry">
-              <div className="terminal-entry-body">
-                <span className={`entry-speaker ${entry.role}`}>
-                  {entry.label || (entry.role === "user" ? userLabel : "Mehek")}:
-                </span>
-                <span>{entry.text}</span>
+      <div className="workspace-grid">
+        <div className="console-column">
+          <main className="terminal-panel" aria-label="Shared Conversation Terminal">
+            {entries.length === 0 ? (
+              <div className="terminal-empty">
+                Only Mehek intelligence console ready. Switch freely between Text Mode and Voice
+                Mode — conversation history and pending actions stay intact. (Ctrl+L to clear)
               </div>
-              {entry.role === "assistant" && (
-                <button
-                  type="button"
-                  className="copy-btn"
-                  onClick={() => handleCopy(entry.id, entry.text)}
-                  aria-label="Copy response"
-                >
-                  {copiedId === entry.id ? <Check size={12} /> : <Copy size={12} />}
-                </button>
-              )}
-            </div>
-          ))
-        )}
-        <div ref={terminalEndRef} />
-      </main>
+            ) : (
+              entries.map((entry) => (
+                <div key={entry.id} className={`terminal-entry role-${entry.role}`}>
+                  <div className="terminal-entry-body">
+                    <div className="entry-meta">
+                      <span className={`entry-speaker ${entry.role}`}>
+                        {entry.label || (entry.role === "user" ? userLabel : "Mehek")}
+                      </span>
+                      <span className="entry-time">{entry.timestamp}</span>
+                    </div>
+                    <span className="entry-text">{entry.text}</span>
+                  </div>
+                  {entry.role === "assistant" && (
+                    <button
+                      type="button"
+                      className="copy-btn"
+                      onClick={() => handleCopy(entry.id, entry.text)}
+                      aria-label="Copy response"
+                    >
+                      {copiedId === entry.id ? <Check size={12} /> : <Copy size={12} />}
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+            <div ref={terminalEndRef} />
+          </main>
 
-      <footer className="bottom-dock">
+          <footer className="bottom-dock">
         {mode === "text" ? (
           <div>
             <div className="text-input-row">
@@ -520,163 +589,60 @@ export function App() {
           </div>
         )}
       </footer>
+        </div>
+
+        {showMonitor && (
+          <SystemIntelligenceMonitor
+            backendStatus={backendStatus}
+            execStatus={execStatus}
+            providerStatus={providerStatus}
+            routeTrace={routeTrace}
+            currentTask={currentTask}
+            voiceState={voiceState}
+            voiceDetail={voiceDetail}
+            muted={muted}
+            language={language}
+            mode={mode}
+            metrics={metrics}
+            groqPool={settingsSnapshot?.ai_providers?.groq_pool}
+            operatingMode={settingsSnapshot?.ai_providers?.operating_mode}
+            ollamaStatus={settingsSnapshot?.ai_providers?.ollama}
+          />
+        )}
+      </div>
 
       {showSettings && (
-        <div className="modal-backdrop">
-          <div className="modal-card">
-            <div className="modal-header">
-              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                <img src={mehekIcon} alt="Mehek" className="brand-logo" />
-                <strong>Voice & Speech Settings</strong>
-              </div>
-              <button className="copy-btn" onClick={() => setShowSettings(false)}>
-                Close
-              </button>
-            </div>
-
-            <div className="field-group">
-              <label>Recognition Language (Offline Faster-Whisper)</label>
-              <select value={language} onChange={(e) => setLanguage(e.target.value)}>
-                <option value="en">English (en)</option>
-                <option value="bn">Bengali (bn — offline multilingual)</option>
-                <option value="auto">Auto-detect</option>
-              </select>
-            </div>
-
-            <div className="field-group">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={ttsEnabled}
-                  onChange={(e) => setTtsEnabled(e.target.checked)}
-                />{" "}
-                Enable Spoken Output (Offline TTS)
-              </label>
-            </div>
-
-            <div className="field-group">
-              <label>Windows Offline Voice</label>
-              <select value={selectedVoice} onChange={(e) => setSelectedVoice(e.target.value)}>
-                {voices.map((v) => (
-                  <option key={v.id} value={v.name}>
-                    {v.name} ({v.language})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="field-group">
-              <label>Speech Speed: {speechSpeed.toFixed(1)}x</label>
-              <input
-                type="range"
-                min="0.6"
-                max="1.8"
-                step="0.1"
-                value={speechSpeed}
-                onChange={(e) => setSpeechSpeed(Number(e.target.value))}
-              />
-            </div>
-
-            <div className="field-group">
-              <label>Speech Volume: {speechVolume}%</label>
-              <input
-                type="range"
-                min="0"
-                max="100"
-                step="5"
-                value={speechVolume}
-                onChange={(e) => setSpeechVolume(Number(e.target.value))}
-              />
-            </div>
-
-            {bengaliNote && (
-              <p style={{ fontSize: "12px", color: "var(--accent-amber)" }}>{bengaliNote}</p>
-            )}
-
-            <div style={{ display: "flex", gap: "10px", marginTop: "14px" }}>
-              <button className="primary-btn" onClick={applyTtsSettings}>
-                Save Settings
-              </button>
-              <button className="secondary-btn" onClick={() => sendCommand({ type: "tts_test" })}>
-                <Volume2 size={14} /> Test Voice
-              </button>
-            </div>
-
-            <div className="about-card">
-              <img src={mehekIcon} alt="Only Mehek" className="brand-logo-lg" />
-              <div style={{ fontSize: "12.5px", lineHeight: 1.5 }}>
-                <div><strong>Only Mehek</strong> · v1.0.0</div>
-                <div style={{ color: "var(--text-secondary)" }}>
-                  Openroot Systems
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {showWizard && (
-        <div className="modal-backdrop">
-          <div className="modal-card">
-            <div className="modal-header">
-              <strong>First-Run Voice Setup Wizard</strong>
-              <button className="copy-btn" onClick={() => setShowWizard(false)}>
-                Close
-              </button>
-            </div>
-
-            {setupProgress && (
-              <div style={{ marginBottom: "12px", fontSize: "13px", color: "var(--accent-blue)" }}>
-                {setupProgress.message} ({setupProgress.percent}%)
-              </div>
-            )}
-
-            {setupReport ? (
-              <div style={{ fontSize: "13px", lineHeight: 1.6 }}>
-                <div>
-                  <strong>Hardware:</strong> {setupReport.hardware.cpu_cores} CPU cores,{" "}
-                  {setupReport.hardware.total_ram_gb} GB RAM,{" "}
-                  {setupReport.hardware.has_gpu
-                    ? `GPU: ${setupReport.hardware.gpu_name}`
-                    : "CPU-only"}
-                </div>
-                <div>
-                  <strong>Selected Multilingual Whisper Model:</strong> {setupReport.whisper_model}{" "}
-                  ({setupReport.whisper_cached ? "Cached locally" : "Not yet downloaded"})
-                </div>
-                <div>
-                  <strong>Microphone:</strong>{" "}
-                  {setupReport.microphone_available
-                    ? `${setupReport.microphone_devices.length} device(s) detected`
-                    : "Unavailable"}
-                </div>
-                <div>
-                  <strong>English Offline TTS:</strong>{" "}
-                  {setupReport.tts_capabilities.english_available ? "Available" : "Unavailable"}
-                </div>
-                <div>
-                  <strong>Bengali Offline TTS:</strong>{" "}
-                  {setupReport.bengali_tts_evaluation.supported
-                    ? "Available"
-                    : setupReport.bengali_tts_evaluation.reason}
-                </div>
-              </div>
-            ) : (
-              <div style={{ fontSize: "13px", color: "var(--text-secondary)" }}>
-                Inspecting hardware and voice capabilities...
-              </div>
-            )}
-
-            <div style={{ display: "flex", gap: "10px", marginTop: "16px" }}>
-              <button className="primary-btn" onClick={() => sendCommand({ type: "setup_run" })}>
-                Run Automated Voice Setup
-              </button>
-              <button className="secondary-btn" onClick={() => sendCommand({ type: "tts_test" })}>
-                Test English Speech
-              </button>
-            </div>
-          </div>
-        </div>
+        <SettingsCentre
+          userLabel={userLabel}
+          mode={mode}
+          showMonitor={showMonitor}
+          onToggleMonitor={() => setShowMonitor((v) => !v)}
+          onSwitchMode={handleModeSwitch}
+          onClearConversation={() => setEntries([])}
+          onExportConversation={handleExportConversation}
+          onClose={() => setShowSettings(false)}
+          sendCommand={sendCommand}
+          language={language}
+          onChangeLanguage={setLanguage}
+          ttsEnabled={ttsEnabled}
+          onChangeTtsEnabled={setTtsEnabled}
+          voices={voices}
+          selectedVoiceId={selectedVoiceId}
+          selectedVoice={selectedVoice}
+          onSelectVoice={selectVoiceOption}
+          speechSpeed={speechSpeed}
+          onChangeSpeechSpeed={setSpeechSpeed}
+          speechVolume={speechVolume}
+          onChangeSpeechVolume={setSpeechVolume}
+          autoLangRouting={autoLangRouting}
+          onChangeAutoLangRouting={setAutoLangRouting}
+          bengaliNote={bengaliNote}
+          voiceState={voiceState}
+          muted={muted}
+          setupReport={setupReport}
+          setupProgress={setupProgress}
+          snapshot={settingsSnapshot}
+        />
       )}
     </div>
   );
