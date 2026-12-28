@@ -196,6 +196,7 @@ describe("Mehek Desktop Dual-Mode UI", () => {
 
     for (const label of [
       "GENERAL",
+      "APPEARANCE",
       "APPLICATION CONTROLS",
       "VOICE & SPEECH",
       "AI & PROVIDERS",
@@ -207,6 +208,17 @@ describe("Mehek Desktop Dual-Mode UI", () => {
     ]) {
       expect(screen.getAllByText(label).length).toBeGreaterThanOrEqual(1);
     }
+
+    // Navigate to APPEARANCE and test Theme Gallery + Accent Colour
+    fireEvent.click(screen.getByText("APPEARANCE"));
+    expect(screen.getByTestId("appearance-settings")).toBeInTheDocument();
+    expect(screen.getByTestId("theme-gallery-grid")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("theme-card-nord-frost"));
+    expect(document.documentElement.getAttribute("data-theme")).toBe("nord-frost");
+    fireEvent.click(screen.getByTestId("accent-violet"));
+    expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("#7A63F5");
+    fireEvent.click(screen.getByText("Reset to Theme Default"));
+    expect(document.documentElement.style.getPropertyValue("--color-accent")).toBe("#5E81AC");
 
     // Navigate to APPLICATION CONTROLS
     fireEvent.click(screen.getByText("APPLICATION CONTROLS"));

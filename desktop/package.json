@@ -1,6 +1,6 @@
 {
   "name": "mehek-desktop",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "Only Mehek",
   "author": "Openroot Systems",
   "main": "dist-electron/main.js",
@@ -11,7 +11,8 @@
     "build": "npm run build:renderer && npm run build:electron",
     "start": "npm run build && electron .",
     "test": "vitest run",
-    "dist:win": "npm run build && electron-builder --win"
+    "dist:win": "npm run build && electron-builder --win",
+    "build:release": "node scripts/release.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
@@ -45,12 +46,46 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "../core", "to": "backend/core", "filter": ["**/*", "!**/__pycache__/**"] },
-      { "from": "../services", "to": "backend/services", "filter": ["**/*", "!**/__pycache__/**"] },
-      { "from": "../configs", "to": "backend/configs", "filter": ["**/*", "!**/__pycache__/**"] },
-      { "from": "../piper", "to": "backend/piper" },
-      { "from": "../.env.example", "to": "backend/.env.example" },
-      { "from": "../.venv/Lib/site-packages", "to": "backend/site-packages", "filter": ["**/*", "!**/__pycache__/**"] }
+      {
+        "from": "../core",
+        "to": "backend/core",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
+      },
+      {
+        "from": "../services",
+        "to": "backend/services",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
+      },
+      {
+        "from": "../configs",
+        "to": "backend/configs",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
+      },
+      {
+        "from": "../piper",
+        "to": "backend/piper"
+      },
+      {
+        "from": "../.env.example",
+        "to": "backend/.env.example"
+      },
+      {
+        "from": "../.venv/Lib/site-packages",
+        "to": "backend/site-packages",
+        "filter": [
+          "**/*",
+          "!**/__pycache__/**"
+        ]
+      }
     ],
     "win": {
       "icon": "assets/branding/mehek-icon.ico",
@@ -58,12 +93,14 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },
     "nsis": {
-      "artifactName": "Only Mehek Setup.exe",
+      "artifactName": "Only Mehek Setup ${version}.exe",
       "installerIcon": "assets/branding/mehek-icon.ico",
       "uninstallerIcon": "assets/branding/mehek-icon.ico",
       "oneClick": false,
