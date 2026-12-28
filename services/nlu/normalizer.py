@@ -30,9 +30,15 @@ _TRANSLITERATION_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:kholo|khulo|open\s+koro|chalu\s+koro)\b", re.I), "open"),
     (re.compile(r"\b(?:khujo|khojo|search\s+koro)\b", re.I), "search"),
     (re.compile(r"\b(?:bandho\s+koro|bondho\s+koro)\b", re.I), "close"),
+    (re.compile(r"(?:ওয়ালপেপারটা|ওয়ালপেপার)"), " wallpaper "),
+    (re.compile(r"(?:ব্লুটুথ)"), " bluetooth "),
+    (re.compile(r"(?:সেটিংসটা|সেটিংস)"), " settings "),
+    (re.compile(r"(?:পাল্টাও|চেঞ্জ\s+করে\s+দাও|চেঞ্জ\s+করতে\s+চাই|চেঞ্জ)"), " change "),
+    (re.compile(r"(?:খুলে\s+দাও|অন\s+করো|চালু\s+করো)"), " open "),
+    (re.compile(r"(?:আমার)"), " my "),
 )
 
-# Space-split known entities -> canonical single-token forms
+# Space-split & common spelling repairs -> canonical forms
 _SPLIT_ENTITY_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bwhats\s+app\b", re.I), "whatsapp"),
     (re.compile(r"\bwats\s+app\b", re.I), "whatsapp"),
@@ -43,6 +49,12 @@ _SPLIT_ENTITY_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgit\s+hub\b", re.I), "github"),
     (re.compile(r"\bg\s+mail\b", re.I), "gmail"),
     (re.compile(r"\bpower\s+shell\b", re.I), "powershell"),
+    (re.compile(r"\bwall\s+paper\b", re.I), "wallpaper"),
+    (re.compile(r"\b(?:wellpaper|wallpapar|walpaper|wallpaer)\b", re.I), "wallpaper"),
+    (re.compile(r"\b(?:blutooth|bluetoth|blooth)\b", re.I), "bluetooth"),
+    (re.compile(r"\b(?:settngs|setings|setttings)\b", re.I), "settings"),
+    (re.compile(r"\bdownlods\b", re.I), "downloads"),
+    (re.compile(r"\bmaximze\b", re.I), "maximize"),
     (re.compile(r"\bvs\s+code\b", re.I), "vscode"),
     (re.compile(r"\bduck\s+duck\s+go\b", re.I), "duckduckgo"),
     (re.compile(r"\bscreen\s+shot\b", re.I), "screenshot"),

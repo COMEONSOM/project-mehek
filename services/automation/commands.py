@@ -874,4 +874,71 @@ def build_default_registry() -> CommandRegistry:
         needs_followup_reasoning=False,
     )
 
+    from services.automation.environment_discovery import get_environment_discovery
+
+    registry.register(
+        "open_settings_page",
+        lambda args: _wrap_desktop_result(
+            get_environment_discovery().open_settings_page(str(args.get("target", "windows_settings")))
+        ),
+        description="Open a specific Windows Settings page (e.g. personalization_background, bluetooth, display, sound, wifi_network, windows_update).",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"target": {"type": "STRING"}},
+            "required": ["target"],
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "discover_wallpapers",
+        lambda args: CommandResult(
+            status=CommandStatus.SUCCESS,
+            message=f"Found {len(cands := [c.to_dict() for c in get_environment_discovery().discover_wallpaper_images(limit=int(args.get('limit', 12)))])} wallpaper image(s).",
+            data={"candidates": cands},
+        ),
+        description="Discover available wallpaper images in Pictures, Desktop, Downloads, and Windows Wallpaper folders.",
+        parameters_schema={"type": "OBJECT", "properties": {"limit": {"type": "INTEGER"}}},
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "apply_wallpaper",
+        lambda args: _wrap_desktop_result(
+            get_environment_discovery().set_wallpaper_verified(str(args.get("image_path", "")))
+        ),
+        description="Apply a verified image file as the Windows desktop wallpaper.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"image_path": {"type": "STRING"}},
+            "required": ["image_path"],
+        },
+        requires_confirmation=True,
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "adjust_brightness",
+        lambda args: _wrap_desktop_result(
+            get_environment_discovery().adjust_brightness(
+                level=args.get("level"),
+                delta=int(args.get("delta", 0)),
+            )
+        ),
+        description="Adjust display brightness by level (0-100) or relative delta.",
+        parameters_schema={
+            "type": "OBJECT",
+            "properties": {"level": {"type": "INTEGER"}, "delta": {"type": "INTEGER"}},
+        },
+        needs_followup_reasoning=False,
+    )
+    registry.register(
+        "get_environment_summary",
+        lambda _args: CommandResult(
+            status=CommandStatus.SUCCESS,
+            message="Environment capability summary retrieved.",
+            data=get_environment_discovery().build_capability_summary(save=True),
+        ),
+        description="Inspect OS metadata, Windows Known Folders, and supported Settings destinations.",
+        parameters_schema={"type": "OBJECT", "properties": {}},
+        needs_followup_reasoning=False,
+    )
+
     return registry

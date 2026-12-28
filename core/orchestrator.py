@@ -19,7 +19,7 @@ from services.ai.llm import (
     LLMClient,
     get_default_client,
 )
-from services.ai.provider import AIProviderManager, GeminiProvider, ProviderStatusCallback
+from services.ai.provider import AIProviderManager, GeminiProvider, OllamaError, ProviderStatusCallback
 from services.automation.commands import CommandRegistry, CommandResult, CommandStatus, build_default_registry
 from services.automation.fast_commands import FastCommandMatcher
 from services.behaviour.analytics import BehaviouralAnalytics
@@ -37,12 +37,14 @@ ConfirmCallback = Callable[[str, dict], bool]
 
 @dataclass
 class PendingAction:
-    """Stateful deterministic action awaiting user selection (e.g. Chrome profile)."""
+    """Stateful deterministic action awaiting user selection (e.g. Chrome profile, wallpaper)."""
 
     action_name: str
     arguments: Dict[str, Any] = field(default_factory=dict)
     pending_selection: str = "chrome_profile"
     available_profiles: List[Dict[str, Any]] = field(default_factory=list)
+    candidates: List[Dict[str, Any]] = field(default_factory=list)
+    selected_candidate: Optional[Dict[str, Any]] = None
     created_at: float = 0.0
 
 
@@ -428,6 +430,24 @@ class Mehek:
                         "Oblique AI completed the request.",
                     )
                     return reply
+            elif self._pending_action.pending_selection in {
+                "wallpaper_choice",
+                "wallpaper_confirm",
+                "settings_followup",
+            }:
+                handled, reply = self._try_handle_pending_env_action(
+                    user_text=text,
+                    turn_start=turn_start,
+                    speak=speak,
+                )
+                if handled:
+                    self._emit_provider_status(
+                        provider_status_callback,
+                        "oblique_ai",
+                        "completed",
+                        "Oblique AI completed the request.",
+                    )
+                    return reply
 
         fast_match = self.fast_matcher.match(text)
         if fast_match is not None:
@@ -478,6 +498,68 @@ class Mehek:
             )
             return nlu_res.clarification_message
         if nlu_res.decision == "execute" and nlu_res.intent is not None:
+            if nlu_res.intent.action in {"wallpaper_discover", "wallpaper_pick_manual"}:
+                reply = self._handle_wallpaper_workflow(
+                    action=nlu_res.intent.action,
+                    user_text=text,
+                    turn_start=turn_start,
+                    speak=speak,
+                )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI handled wallpaper discovery.",
+                )
+                return reply
+
+            if nlu_res.intent.action == "open_settings_page":
+                res = self.registry.execute("open_settings_page", {"target": nlu_res.intent.target})
+                reply = res.message
+                if res.status == CommandStatus.SUCCESS and res.data.get("destination_key") in {"bluetooth", "wifi_network"}:
+                    self._pending_action = PendingAction(
+                        action_name="open_settings_page",
+                        arguments={"target": res.data.get("destination_key")},
+                        pending_selection="settings_followup",
+                        created_at=time.monotonic(),
+                    )
+                self._deliver_reply(reply, speak=speak)
+                self._record_turn(
+                    text,
+                    status="success" if res.status == CommandStatus.SUCCESS else "failed",
+                    response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                    execution_source="oblique_ai",
+                )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI opened Windows Settings.",
+                )
+                return reply
+
+            if nlu_res.intent.action == "adjust_brightness":
+                res = self.registry.execute("adjust_brightness", dict(nlu_res.intent.parameters))
+                if res.status == CommandStatus.FAILED and not res.data.get("supported", True):
+                    nav = self.registry.execute("open_settings_page", {"target": "display"})
+                    reply = f"{res.message} {nav.message}".strip()
+                else:
+                    reply = res.message
+                self._deliver_reply(reply, speak=speak)
+                self._record_turn(
+                    text,
+                    status="success" if res.status == CommandStatus.SUCCESS else "failed",
+                    response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                    execution_source="oblique_ai",
+                )
+                self._emit_provider_status(
+                    provider_status_callback,
+                    "oblique_ai",
+                    "completed",
+                    "Oblique AI handled brightness control.",
+                )
+                return reply
+
             if nlu_res.intent.action in {"inspect_last_launch", "recover_failed_launch"}:
                 reply = self._handle_launch_inspection_or_recovery(
                     action=nlu_res.intent.action,
@@ -573,7 +655,12 @@ class Mehek:
             return reply
 
         turn_result = provider_res.turn
-        exec_source = provider_res.provider_used  # "groq" | "gemini"
+        exec_source = provider_res.provider_used  # "groq" | "gemini" | "ollama"
+        completed_label = (
+            f"Ollama / {turn_result.model or settings.ollama_model or 'qwen'}"
+            if exec_source == "ollama"
+            else exec_source.capitalize()
+        )
 
         if turn_result.function_calls:
             reply = self._handle_function_calls(
@@ -591,7 +678,7 @@ class Mehek:
                 provider_status_callback,
                 exec_source,
                 "completed",
-                f"{exec_source.capitalize()} completed the request.",
+                f"{completed_label} — Local inference completed." if exec_source == "ollama" else f"{completed_label} completed the request.",
             )
             return reply
 
@@ -609,7 +696,7 @@ class Mehek:
             provider_status_callback,
             exec_source,
             "completed",
-            f"{exec_source.capitalize()} completed the request.",
+            f"{completed_label} — Local inference completed." if exec_source == "ollama" else f"{completed_label} completed the request.",
         )
         return reply
 
@@ -856,6 +943,177 @@ class Mehek:
             execution_source="oblique_ai",
         )
         return reply
+
+    def _handle_wallpaper_workflow(
+        self,
+        *,
+        action: str,
+        user_text: str,
+        turn_start: float,
+        speak: bool,
+    ) -> str:
+        from services.automation.environment_discovery import get_environment_discovery
+
+        env = get_environment_discovery()
+        if action == "wallpaper_pick_manual":
+            picked = env.open_native_image_picker()
+            if picked.get("success") and picked.get("path"):
+                p = Path(picked["path"])
+                cand = {"index": 1, "filename": p.name, "full_path": str(p), "source_folder": p.parent.name}
+                self._pending_action = PendingAction(
+                    action_name="apply_wallpaper",
+                    pending_selection="wallpaper_confirm",
+                    selected_candidate=cand,
+                    created_at=time.monotonic(),
+                )
+                reply = f"Selected '{p.name}'. Would you like me to apply it as your desktop wallpaper?"
+            elif picked.get("cancelled"):
+                reply = "Wallpaper selection cancelled."
+            else:
+                nav = self.registry.execute("open_settings_page", {"target": "personalization_background"})
+                reply = f"{picked.get('message', '')} {nav.message}".strip()
+            self._deliver_reply(reply, speak=speak)
+            self._record_turn(user_text, status="success", response_time_ms=(time.perf_counter() - turn_start) * 1000.0, execution_source="oblique_ai")
+            return reply
+
+        cands = [c.to_dict() for c in env.discover_wallpaper_images(limit=8)]
+        if not cands:
+            picked = env.open_native_image_picker()
+            if picked.get("success") and picked.get("path"):
+                p = Path(picked["path"])
+                self._pending_action = PendingAction(
+                    action_name="apply_wallpaper",
+                    pending_selection="wallpaper_confirm",
+                    selected_candidate={"filename": p.name, "full_path": str(p), "source_folder": p.parent.name},
+                    created_at=time.monotonic(),
+                )
+                reply = f"No preset wallpapers found, so I opened the image picker. Selected '{p.name}'. Would you like me to apply it?"
+            else:
+                nav = self.registry.execute("open_settings_page", {"target": "personalization_background"})
+                reply = f"No wallpaper images were discovered in Pictures, Desktop, or Downloads. {nav.message}".strip()
+            self._deliver_reply(reply, speak=speak)
+            self._record_turn(user_text, status="success", response_time_ms=(time.perf_counter() - turn_start) * 1000.0, execution_source="oblique_ai")
+            return reply
+
+        self._pending_action = PendingAction(
+            action_name="apply_wallpaper",
+            pending_selection="wallpaper_choice",
+            candidates=cands,
+            created_at=time.monotonic(),
+        )
+        lines = [f"I found {len(cands)} image(s) that can be used as wallpapers. Choose one by number or say 'let me choose':"]
+        for c in cands[:6]:
+            lines.append(f"{c['index']}. {c['filename']} ({c['source_folder']})")
+        reply = "\n".join(lines)
+        self._deliver_reply(reply, speak=speak)
+        self._record_turn(user_text, status="success", response_time_ms=(time.perf_counter() - turn_start) * 1000.0, execution_source="oblique_ai")
+        return reply
+
+    def _try_handle_pending_env_action(
+        self,
+        *,
+        user_text: str,
+        turn_start: float,
+        speak: bool,
+    ) -> tuple[bool, str]:
+        pending = self._pending_action
+        assert pending is not None
+        cleaned = " ".join((user_text or "").strip().split()).rstrip(".!?")
+        low = cleaned.lower()
+
+        if low in {"cancel", "nevermind", "never mind", "stop", "no", "no thanks", "abort"}:
+            self._pending_action = None
+            reply = "Cancelled the pending operation."
+            self._deliver_reply(reply, speak=speak)
+            return True, reply
+
+        if pending.pending_selection == "settings_followup":
+            if re.search(r"\b(?:turn|switch)\s+it\s+(?:on|off)\b|\benable\s+it\b|\bdisable\s+it\b", low):
+                target = str(pending.arguments.get("target") or "bluetooth")
+                res = self.registry.execute("open_settings_page", {"target": target})
+                self._pending_action = None
+                reply = f"{res.message} Use the toggle in the opened Settings window to complete this change."
+                self._deliver_reply(reply, speak=speak)
+                return True, reply
+            # Any unrelated input supersedes settings_followup
+            self._pending_action = None
+            return False, ""
+
+        if pending.pending_selection == "wallpaper_confirm":
+            if re.search(r"\b(?:yes|apply|confirm|ok|sure|do\s+it|হ্যাঁ)\b", low):
+                cand = pending.selected_candidate or {}
+                self._pending_action = None
+                res = self.registry.execute(
+                    "apply_wallpaper",
+                    {"image_path": cand.get("full_path", "")},
+                    confirmed=True,
+                )
+                reply = res.message
+                self._deliver_reply(reply, speak=speak)
+                self._record_turn(
+                    user_text,
+                    status="success" if res.status == CommandStatus.SUCCESS else "failed",
+                    response_time_ms=(time.perf_counter() - turn_start) * 1000.0,
+                    execution_source="oblique_ai",
+                )
+                return True, reply
+            # Unrelated command supersedes
+            self._pending_action = None
+            return False, ""
+
+        if pending.pending_selection == "wallpaper_choice":
+            if "let me choose" in low or "manual" in low or "picker" in low:
+                self._pending_action = None
+                reply = self._handle_wallpaper_workflow(
+                    action="wallpaper_pick_manual",
+                    user_text=user_text,
+                    turn_start=turn_start,
+                    speak=speak,
+                )
+                return True, reply
+
+            # Parse ordinal / numeric / latest / filename selection
+            chosen: Optional[Dict[str, Any]] = None
+            ordinal_map = {
+                "first": 1, "1st": 1,
+                "second": 2, "2nd": 2,
+                "third": 3, "3rd": 3,
+                "fourth": 4, "4th": 4,
+                "fifth": 5, "5th": 5,
+                "latest": 1, "newest": 1, "recent": 1,
+            }
+            if low.isdigit():
+                idx = int(low)
+                chosen = next((c for c in pending.candidates if c.get("index") == idx), None)
+            if chosen is None:
+                for word, idx in ordinal_map.items():
+                    if re.search(rf"\b{word}\b", low):
+                        chosen = next((c for c in pending.candidates if c.get("index") == idx), None)
+                        break
+            if chosen is None and ("এই ছবিটা" in cleaned or "select" in low or "choose" in low):
+                # Filename match if mentioned
+                for c in pending.candidates:
+                    if str(c.get("filename", "")).lower() in low:
+                        chosen = c
+                        break
+
+            if chosen is None:
+                # If it's a new explicit command (e.g. "Open PowerShell"), supersede cleanly
+                if self.fast_matcher.match(user_text) is not None or self.nlu.parse(user_text).decision in {"execute", "reply"}:
+                    self._pending_action = None
+                    return False, ""
+                reply = "Please choose a wallpaper number (e.g. 'select the second one'), say 'let me choose', or say 'cancel'."
+                self._deliver_reply(reply, speak=speak)
+                return True, reply
+
+            # If user explicitly said "apply <filename/option>", apply after confirmation or ask
+            pending.selected_candidate = chosen
+            pending.pending_selection = "wallpaper_confirm"
+            reply = f"Selected '{chosen['filename']}' ({chosen['source_folder']}). Would you like me to apply it?"
+            self._deliver_reply(reply, speak=speak)
+            return True, reply
+
+        return False, ""
 
     def _intent_to_command(self, intent: StructuredIntent) -> tuple[str, Dict[str, Any]]:
         if intent.action == "maximize_window":
@@ -1117,7 +1375,26 @@ class Mehek:
                 }
                 for idx, (name, _, res) in enumerate(results)
             ]
-            if execution_source == "groq" and model_content is not None and hasattr(self.groq, "continue_with_tool_results"):
+            if execution_source == "ollama" and self.provider_manager.fallback is not None:
+                tool_summary = json.dumps(
+                    [
+                        {"action": name, "status": res.status.value, "message": res.message, "data": res.data}
+                        for name, _, res in results
+                    ],
+                    ensure_ascii=False,
+                )
+                followup_messages = list(messages)
+                followup_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Tool execution results:\n{tool_summary}\n\n"
+                            "Summarize these results clearly and concisely for the user."
+                        ),
+                    }
+                )
+                reply = self.provider_manager.fallback.chat(followup_messages)
+            elif execution_source == "groq" and model_content is not None and hasattr(self.groq, "continue_with_tool_results"):
                 reply = self.groq.continue_with_tool_results(
                     messages,
                     model_content=model_content,
@@ -1148,7 +1425,7 @@ class Mehek:
                     }
                 )
                 reply = self.llm.chat(followup_messages)
-        except (GeminiError, GroqError) as exc:
+        except (GeminiError, GroqError, OllamaError) as exc:
             logger.warning("Follow-up AI call failed (%s); falling back to tool output.", exc)
             reply = " ".join(r.message for _, _, r in results if r.message).strip()
 

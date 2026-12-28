@@ -99,6 +99,37 @@ _BING_SOFTWARE_RE = re.compile(
     re.I,
 )
 
+# Environment-aware Wallpaper, Settings Navigation, and Brightness intents
+_WALLPAPER_MANUAL_RE = re.compile(
+    r"\b(?:let\s+me\s+choose(?:\s+manually)?|open\s+(?:the\s+)?image\s+picker|choose\s+(?:wallpaper|image)\s+manually)\b",
+    re.I,
+)
+_WALLPAPER_SETTINGS_RE = re.compile(
+    r"\b(?:show|open)\s+(?:me\s+)?(?:the\s+)?(?:wallpaper|background|personalization)\s+settings\b",
+    re.I,
+)
+_WALLPAPER_GOAL_RE = re.compile(
+    r"\b(?:change|set|find|new|different|update|switch)\b.*\b(?:wallpaper|desktop\s+background)\b|\b(?:wallpaper|desktop\s+background)\b.*\b(?:change|set|find|new|different|update)\b",
+    re.I,
+)
+_BRIGHTNESS_UP_RE = re.compile(
+    r"\b(?:make\s+(?:the\s+)?screen\s+brighter|increase\s+(?:screen\s+)?brightness|brightness\s+up|brighter)\b",
+    re.I,
+)
+_BRIGHTNESS_DOWN_RE = re.compile(
+    r"\b(?:dim\s+(?:the\s+)?screen|decrease\s+(?:screen\s+)?brightness|brightness\s+down|lower\s+brightness)\b",
+    re.I,
+)
+_SETTINGS_NAV_RE = re.compile(
+    r"^(?:(?:open|show|go\s+to|change|adjust|connect)\s+)?(?:my\s+|the\s+)?(?P<target>"
+    r"windows\s+settings|settings|personalization(?:\s+background)?|display(?:\s+resolution|\s+settings)?|"
+    r"bluetooth(?:\s+settings)?|wi-?fi(?:\s+settings)?|network(?:\s+settings)?|sound(?:\s+settings)?|"
+    r"default\s+(?:apps|browser)|installed\s+apps|power(?:\s+mode|\s+settings)?|battery\s+settings|"
+    r"language(?:\s+settings)?|accessibility(?:\s+settings)?|windows\s+update|storage(?:\s+settings)?|"
+    r"printer(?:\s+settings)?)(?:\s+open)?\s*$",
+    re.I,
+)
+
 
 @dataclass
 class StructuredIntent:
@@ -227,6 +258,80 @@ class CommandUnderstandingEngine:
                 confidence=0.98,
                 matched_entity="bing",
                 matched_alias="bing software",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        # 0d. Environment-aware Wallpaper, Settings Navigation, and Brightness goals
+        if _WALLPAPER_SETTINGS_RE.search(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="open_settings_page", target="personalization_background"),
+                confidence=0.98,
+                matched_entity="personalization_background",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _WALLPAPER_MANUAL_RE.search(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="wallpaper_pick_manual", target="wallpaper"),
+                confidence=0.98,
+                matched_entity="wallpaper",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _WALLPAPER_GOAL_RE.search(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(action="wallpaper_discover", target="wallpaper"),
+                confidence=0.97,
+                matched_entity="wallpaper",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _BRIGHTNESS_UP_RE.search(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(
+                    action="adjust_brightness",
+                    target="display",
+                    parameters={"delta": 15},
+                ),
+                confidence=0.96,
+                matched_entity="brightness",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        if _BRIGHTNESS_DOWN_RE.search(cleaned):
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(
+                    action="adjust_brightness",
+                    target="display",
+                    parameters={"delta": -15},
+                ),
+                confidence=0.96,
+                matched_entity="brightness",
+                parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        m_set = _SETTINGS_NAV_RE.match(cleaned)
+        if m_set:
+            return UnderstandingResult(
+                decision="execute",
+                original_input=norm.original,
+                normalized_input=cleaned,
+                intent=StructuredIntent(
+                    action="open_settings_page",
+                    target=m_set.group("target").strip(),
+                ),
+                confidence=0.97,
+                matched_entity=m_set.group("target").strip().lower(),
                 parsing_latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
