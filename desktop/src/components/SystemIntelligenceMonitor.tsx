@@ -62,6 +62,9 @@ function providerDisplay(provider: string): { title: string; subtitle: string; a
   if (key === "gemini") {
     return { title: "GEMINI", subtitle: "ADVANCED REASONING", accent: "mint" };
   }
+  if (key === "ollama" || key === "local_ollama") {
+    return { title: "OLLAMA / QWEN", subtitle: "LOCAL ON-DEVICE AI", accent: "violet" };
+  }
   return { title: "STANDBY", subtitle: "AWAITING INPUT", accent: "muted" };
 }
 

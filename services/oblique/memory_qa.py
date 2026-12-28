@@ -25,7 +25,8 @@ _BENGALI_CHAR_RE = re.compile(r"[\u0980-\u09FF]")
 # English & Bengali profile/identity query patterns
 _ASK_FULL_NAME_RE = re.compile(
     r"^(?:"
-    r"what(?:'s|\s+is)\s+my\s+full\s+name|"
+    r"(?:what(?:'s|\s+is)\s+)?my\s+full\s+name|"
+    r"full\s+name|"
     r"tell\s+me\s+my\s+full\s+name|"
     r"do\s+you\s+know\s+who\s+i\s+am|"
     r"who\s+am\s+i|"
@@ -69,10 +70,21 @@ _ASK_COLOR_RE = re.compile(
     re.I,
 )
 
+_ASK_EDUCATION_RE = re.compile(
+    r"^(?:"
+    r"what\s+(?:am\s+i|are\s+you)\s+studying|"
+    r"where\s+(?:do\s+i|am\s+i)\s+study(?:ing)?|"
+    r"what(?:'s|\s+is)\s+my\s+(?:education|degree|course|university|college)|"
+    r"tell\s+me\s+about\s+my\s+education"
+    r")\??$",
+    re.I,
+)
+
 _PURE_PROFILE_STATEMENT_RE = re.compile(
     r"^(?:"
     r"(?:my\s+(?:full\s+)?name\s+is|you\s+can\s+call\s+me|call\s+me|the\s+correct\s+spelling\s+is|"
-    r"i\s+live\s+in|my\s+favou?rite\s+colou?r\s+is|my\s+(?:preferred\s+name|nickname)\s+is)"
+    r"i\s+live\s+in|my\s+favou?rite\s+colou?r\s+is|my\s+(?:preferred\s+name|nickname)\s+is|"
+    r"i\s+am\s+(?:currently\s+)?(?:pursuing|studying|doing))"
     r"[^?!]+[.!]?\s*)+$",
     re.I,
 )
@@ -157,6 +169,11 @@ class ObliqueMemoryController:
                 parts.append(f"you live in {profile.get('location')}")
             if "favorite_color" in extraction.profile_updates:
                 parts.append(f"your favorite color is {profile.get('favorite_color')}")
+            if "education_status" in extraction.profile_updates:
+                edu_str = str(profile.get("education_status"))
+                if profile.get("institution"):
+                    edu_str += f" at {profile.get('institution')}"
+                parts.append(edu_str.lower())
             if parts:
                 verb = "Updated" if extraction.is_correction else "Remembered"
                 outcome.direct_reply = f"{verb}: " + ", and ".join(parts) + "."
@@ -214,6 +231,17 @@ class ObliqueMemoryController:
 
         if _ASK_COLOR_RE.match(cleaned) and profile.get("favorite_color"):
             return f"Your favorite color is {profile['favorite_color']}.", "MEMORY_RETRIEVED"
+
+        if _ASK_EDUCATION_RE.match(cleaned) and (profile.get("education_status") or profile.get("institution")):
+            edu = str(profile.get("education_status") or "Studying").strip()
+            inst = str(profile.get("institution") or "").strip()
+            # Format cleanly: "You are currently pursuing MBA at Calcutta University."
+            if edu.lower().startswith("currently pursuing "):
+                deg = edu[len("currently pursuing ") :].strip()
+                msg = f"You are currently pursuing {deg}" + (f" at {inst}." if inst else ".")
+            else:
+                msg = f"{edu}" + (f" at {inst}." if inst else ".")
+            return msg, "MEMORY_RETRIEVED"
 
         return None
 

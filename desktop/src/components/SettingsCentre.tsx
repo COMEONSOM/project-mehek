@@ -5,6 +5,7 @@ import {
   Globe,
   Info,
   Mic,
+  Palette,
   Shield,
   Sliders,
   Terminal,
@@ -13,6 +14,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { AppearanceSettings } from "./AppearanceSettings";
 import type {
   InteractionMode,
   MehekAppInfo,
@@ -25,6 +27,7 @@ import mehekIcon from "../../assets/branding/only-mehek-original.png";
 
 export type SettingsSectionId =
   | "general"
+  | "appearance"
   | "application_controls"
   | "voice_speech"
   | "ai_providers"
@@ -47,6 +50,12 @@ export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
     title: "GENERAL",
     description: "User profile label, default interaction mode, and workspace preferences.",
     icon: <Sliders size={14} />,
+  },
+  {
+    id: "appearance",
+    title: "APPEARANCE",
+    description: "Appearance mode, 18-theme Dark & Light gallery, accent colour, and live preview.",
+    icon: <Palette size={14} />,
   },
   {
     id: "application_controls",
@@ -280,6 +289,8 @@ export function SettingsCentre(props: SettingsCentreProps) {
                 </div>
               </div>
             )}
+
+            {activeSection === "appearance" && <AppearanceSettings />}
 
             {activeSection === "application_controls" && (
               <div className="settings-group">
@@ -693,8 +704,9 @@ export function SettingsCentre(props: SettingsCentreProps) {
                   <div className="about-card" style={{ marginTop: 0 }}>
                     <img src={mehekIcon} alt="Only Mehek" className="brand-logo-lg" />
                     <div style={{ fontSize: "13px", lineHeight: 1.5 }}>
-                      <div><strong>{appInfo?.productName || "Only Mehek"}</strong> · v{appInfo?.appVersion || "1.0.0"}</div>
-                      <div style={{ color: "var(--mehek-muted)" }}>{appInfo?.company || "Openroot Systems"}</div>
+                      <div><strong>{appInfo?.productName || "Only Mehek"}</strong></div>
+                      <div>Version {appInfo?.appVersion || "1.0.0"}</div>
+                      <div style={{ color: "var(--mehek-muted)" }}>Publisher: {appInfo?.company || "Openroot Systems"}</div>
                     </div>
                   </div>
                   <div className="kv-list" style={{ marginTop: "12px" }}>

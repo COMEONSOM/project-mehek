@@ -26,6 +26,7 @@ import {
   type SessionMetrics,
 } from "./components/SystemIntelligenceMonitor";
 import { SettingsCentre } from "./components/SettingsCentre";
+import { ThemeProvider } from "./theme/ThemeProvider";
 import mehekIcon from "../assets/branding/only-mehek-original.png";
 
 const MODE_STORAGE_KEY = "mehek_interaction_mode";
@@ -35,6 +36,14 @@ function formatNow(): string {
 }
 
 export function App() {
+  return (
+    <ThemeProvider>
+      <AppContent />
+    </ThemeProvider>
+  );
+}
+
+function AppContent() {
   const [mode, setMode] = useState<InteractionMode>(() => {
     const saved = window.localStorage.getItem(MODE_STORAGE_KEY);
     return saved === "voice" ? "voice" : "text";

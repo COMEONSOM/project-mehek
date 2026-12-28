@@ -266,7 +266,7 @@ function createWindow(): void {
     minWidth: 860,
     minHeight: 600,
     backgroundColor: "#101319",
-    title: "Only Mehek",
+    title: " ",
     icon: windowIcon,
     autoHideMenuBar: true,
     webPreferences: {
@@ -275,6 +275,13 @@ function createWindow(): void {
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+  mainWindow.setTitle(" ");
+  mainWindow.on("page-title-updated", (event) => {
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setTitle(" ");
+    }
   });
   mainWindow.setMenuBarVisibility(false);
   mainWindow.removeMenu();

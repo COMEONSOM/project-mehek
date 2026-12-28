@@ -70,42 +70,150 @@ class GeminiProvider:
         return self.client.chat(messages)
 
 
+class OllamaError(RuntimeError):
+    """Base error for local Ollama provider failures."""
+
+
+class OllamaUnavailableError(OllamaError):
+    """Raised when the local Ollama server or configured model is unreachable."""
+
+
+class OllamaTimeoutError(OllamaError):
+    """Raised when a local Ollama inference request exceeds its read timeout."""
+
+
+class OllamaResponseError(OllamaError):
+    """Raised when Ollama returns an incomplete, empty, or malformed response."""
+
+
+def _normalize_ollama_base_url(raw_url: str) -> str:
+    url = (raw_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    for suffix in ("/v1", "/api"):
+        if url.lower().endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+    return url or "http://127.0.0.1:11434"
+
+
 class LocalAIProvider:
     """Local Ollama + Qwen provider for Private Mode and Adaptive Mode fallback."""
 
     name = "ollama"
+
+    # Lifecycle & inference states
+    STATE_SERVER_READY = "OLLAMA_SERVER_READY"
+    STATE_MODEL_AVAILABLE = "QWEN_MODEL_AVAILABLE"
+    STATE_MODEL_LOADING = "MODEL_LOADING"
+    STATE_INFERENCE_RUNNING = "INFERENCE_RUNNING"
+    STATE_INFERENCE_COMPLETED = "INFERENCE_COMPLETED"
+    STATE_INFERENCE_FAILED = "INFERENCE_FAILED"
 
     def __init__(
         self,
         *,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: Optional[float] = None,
+        connect_timeout_seconds: Optional[float] = None,
+        health_timeout_seconds: Optional[float] = None,
+        api_mode: str = "native",
     ) -> None:
-        self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
+        self.base_url = _normalize_ollama_base_url(base_url or settings.ollama_base_url)
         self.configured_model = (model if model is not None else settings.ollama_model).strip()
         self.model = self.configured_model
-        self.timeout_seconds = timeout_seconds
+        self.connect_timeout_seconds = float(
+            connect_timeout_seconds
+            if connect_timeout_seconds is not None
+            else settings.ollama_connect_timeout_seconds
+        )
+        self.health_timeout_seconds = float(
+            health_timeout_seconds
+            if health_timeout_seconds is not None
+            else settings.ollama_health_timeout_seconds
+        )
+        self.timeout_seconds = float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else settings.ollama_inference_timeout_seconds
+        )
+        self.api_mode = api_mode if api_mode in {"native", "openai"} else "native"
+        self.state: str = ""
+        self.server_ready: bool = False
+        self.model_available: bool = False
+        self.last_error: str = ""
+
+    def _inference_timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(
+            connect=self.connect_timeout_seconds,
+            read=self.timeout_seconds,
+            write=self.connect_timeout_seconds,
+            pool=self.connect_timeout_seconds,
+        )
 
     def _fetch_installed_models(self) -> List[str]:
-        resp = httpx.get(f"{self.base_url}/api/tags", timeout=2.0)
+        """Lightweight readiness check using /api/tags with /v1/models fallback."""
+        try:
+            resp = httpx.get(
+                f"{self.base_url}/api/tags",
+                timeout=self.health_timeout_seconds,
+            )
+            if resp.status_code == 200:
+                self.server_ready = True
+                self.state = self.STATE_SERVER_READY
+                return [
+                    str(m.get("name", "")).strip()
+                    for m in (resp.json().get("models") or [])
+                    if m.get("name")
+                ]
+        except Exception:
+            pass
+
+        resp = httpx.get(
+            f"{self.base_url}/v1/models",
+            timeout=self.health_timeout_seconds,
+        )
         if resp.status_code != 200:
+            self.server_ready = False
             return []
+        self.server_ready = True
+        self.state = self.STATE_SERVER_READY
         return [
-            str(m.get("name", "")).strip()
-            for m in (resp.json().get("models") or [])
-            if m.get("name")
+            str(m.get("id", "")).strip()
+            for m in (resp.json().get("data") or [])
+            if m.get("id")
         ]
 
+    @staticmethod
+    def _match_model_name(configured: str, installed: List[str]) -> str:
+        if not configured:
+            return ""
+        if configured in installed:
+            return configured
+        cfg_low = configured.lower()
+        for m in installed:
+            if m.lower() == cfg_low or m.lower().startswith(f"{cfg_low}:"):
+                return m
+        return ""
+
     def _resolve_model(self) -> str:
-        if self.model:
-            return self.model
         installed = self._fetch_installed_models()
         if not installed:
+            self.model_available = False
+            return ""
+        if self.configured_model:
+            matched = self._match_model_name(self.configured_model, installed)
+            if matched:
+                self.model = matched
+                self.model_available = True
+                self.state = self.STATE_MODEL_AVAILABLE
+                return self.model
+            self.model_available = False
             return ""
         # Prefer installed Qwen model (e.g. qwen3:8b, qwen3.5:2b)
         qwen = [m for m in installed if "qwen" in m.lower()]
         self.model = qwen[0] if qwen else installed[0]
+        self.model_available = bool(self.model)
+        if self.model_available:
+            self.state = self.STATE_MODEL_AVAILABLE
         return self.model
 
     def inspect_status(self) -> Dict[str, Any]:
@@ -117,57 +225,96 @@ class LocalAIProvider:
             service_running = True
         except Exception:
             service_running = False
+            self.server_ready = False
 
-        selected = self.configured_model or (
-            next((m for m in installed_models if "qwen" in m.lower()), installed_models[0] if installed_models else "")
-        )
+        selected = ""
+        if self.configured_model:
+            selected = self._match_model_name(self.configured_model, installed_models) or self.configured_model
+        elif installed_models:
+            selected = next(
+                (m for m in installed_models if "qwen" in m.lower()),
+                installed_models[0],
+            )
         qwen_available = any("qwen" in m.lower() for m in installed_models)
+        if service_running and (selected in installed_models or qwen_available):
+            self.model_available = True
+            self.state = self.STATE_MODEL_AVAILABLE
         return {
             "ollama_installed": installed_bin or service_running,
             "service_running": service_running,
+            "server_ready": service_running,
             "base_url": self.base_url,
             "installed_models": installed_models,
             "selected_model": selected,
             "qwen_available": qwen_available,
+            "state": self.state or (self.STATE_SERVER_READY if service_running else "OFFLINE"),
+            "last_error": self.last_error,
         }
 
     def is_available(self) -> bool:
         try:
             return bool(self._resolve_model())
         except Exception:
+            self.server_ready = False
+            self.model_available = False
             return False
 
-    def generate_with_tools(
-        self,
-        messages: List[Message],
-        *,
-        tools: Optional[List[types.Tool]] = None,
-    ) -> GeminiTurnResult:
-        target_model = self._resolve_model()
-        if not target_model:
-            raise RuntimeError("No local Ollama model is available.")
+    @staticmethod
+    def _serialize_messages(messages: List[Message]) -> List[Dict[str, str]]:
+        serialized: List[Dict[str, str]] = []
+        for m in messages:
+            role = str(m.get("role") or "user").strip().lower()
+            if role not in {"system", "user", "assistant", "tool"}:
+                role = "user"
+            content = m.get("content")
+            if content is None:
+                content = ""
+            serialized.append({"role": role, "content": str(content)})
+        return serialized
 
+    def _build_native_payload(
+        self,
+        *,
+        model: str,
+        messages: List[Message],
+        tools: Optional[List[types.Tool]] = None,
+    ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
-            "model": target_model,
-            "messages": messages,
+            "model": model,
+            "messages": self._serialize_messages(messages),
             "stream": False,
+            "options": {
+                "temperature": settings.ollama_temperature,
+                "num_ctx": settings.ollama_context,
+            },
         }
         ollama_tools = GroqProvider._convert_tools(tools) if tools else []
         if ollama_tools:
             payload["tools"] = ollama_tools
+        return payload
 
-        t0 = time.perf_counter()
-        resp = httpx.post(
-            f"{self.base_url}/api/chat",
-            json=payload,
-            timeout=self.timeout_seconds,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        msg = data.get("message") or {}
-        content = str(msg.get("content") or "").strip()
+    def _build_openai_payload(
+        self,
+        *,
+        model: str,
+        messages: List[Message],
+        tools: Optional[List[types.Tool]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": self._serialize_messages(messages),
+            "stream": False,
+            "temperature": settings.ollama_temperature,
+        }
+        ollama_tools = GroqProvider._convert_tools(tools) if tools else []
+        if ollama_tools:
+            payload["tools"] = ollama_tools
+        return payload
+
+    @staticmethod
+    def _parse_tool_calls(raw_calls: Any) -> List[ToolCall]:
         calls: List[ToolCall] = []
-        for tc in msg.get("tool_calls") or []:
+        for tc in raw_calls or []:
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "").strip()
             if not name:
@@ -178,26 +325,132 @@ class LocalAIProvider:
                     raw_args = json.loads(raw_args)
                 except Exception:
                     raw_args = {}
-            calls.append(ToolCall(name=name, args=dict(raw_args) if isinstance(raw_args, dict) else {}))
+            calls.append(
+                ToolCall(
+                    name=name,
+                    args=dict(raw_args) if isinstance(raw_args, dict) else {},
+                    call_id=tc.get("id"),
+                )
+            )
+        return calls
 
+    @classmethod
+    def _parse_native_response(cls, data: Dict[str, Any]) -> tuple[str, List[ToolCall]]:
+        if not isinstance(data, dict):
+            raise OllamaResponseError("Invalid response payload from local Ollama.")
+        if data.get("error"):
+            raise OllamaResponseError(f"Ollama error: {data['error']}")
+        if data.get("done") is False:
+            raise OllamaResponseError("Local Ollama returned an incomplete response (done=false).")
+
+        msg = data.get("message") or {}
+        if not isinstance(msg, dict):
+            raise OllamaResponseError("Local Ollama response is missing the message object.")
+
+        # Never expose or persist msg["thinking"]; extract only user-facing msg["content"]
+        content = str(msg.get("content") or "").strip()
+        calls = cls._parse_tool_calls(msg.get("tool_calls"))
+        if not content and not calls:
+            raise OllamaResponseError("Local Ollama returned an empty response.")
+        return content, calls
+
+    @classmethod
+    def _parse_openai_response(cls, data: Dict[str, Any]) -> tuple[str, List[ToolCall]]:
+        if not isinstance(data, dict):
+            raise OllamaResponseError("Invalid OpenAI-compatible response payload from local Ollama.")
+        if data.get("error"):
+            raise OllamaResponseError(f"Ollama error: {data['error']}")
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise OllamaResponseError("Local Ollama OpenAI-compatible response has no choices.")
+        msg = choices[0].get("message") or {}
+        content = str(msg.get("content") or "").strip()
+        calls = cls._parse_tool_calls(msg.get("tool_calls"))
+        if not content and not calls:
+            raise OllamaResponseError("Local Ollama returned an empty response.")
+        return content, calls
+
+    def _post_chat(
+        self,
+        *,
+        model: str,
+        messages: List[Message],
+        tools: Optional[List[types.Tool]] = None,
+    ) -> tuple[str, List[ToolCall], float]:
+        if self.api_mode == "openai":
+            url = f"{self.base_url}/v1/chat/completions"
+            payload = self._build_openai_payload(model=model, messages=messages, tools=tools)
+            parser = self._parse_openai_response
+        else:
+            url = f"{self.base_url}/api/chat"
+            payload = self._build_native_payload(model=model, messages=messages, tools=tools)
+            parser = self._parse_native_response
+
+        self.state = self.STATE_INFERENCE_RUNNING
+        self.last_error = ""
+        t0 = time.perf_counter()
+        try:
+            resp = httpx.post(url, json=payload, timeout=self._inference_timeout())
+            resp.raise_for_status()
+            data = resp.json()
+            content, calls = parser(data)
+            self.state = self.STATE_INFERENCE_COMPLETED
+            return content, calls, (time.perf_counter() - t0) * 1000.0
+        except httpx.TimeoutException as exc:
+            self.state = self.STATE_INFERENCE_FAILED
+            self.last_error = f"Local inference timed out after {int(self.timeout_seconds)}s."
+            raise OllamaTimeoutError(self.last_error) from exc
+        except httpx.ConnectError as exc:
+            self.server_ready = False
+            self.state = self.STATE_INFERENCE_FAILED
+            self.last_error = f"Cannot connect to local Ollama at {self.base_url}."
+            raise OllamaUnavailableError(self.last_error) from exc
+        except httpx.HTTPStatusError as exc:
+            self.state = self.STATE_INFERENCE_FAILED
+            self.last_error = f"Local Ollama HTTP {exc.response.status_code}."
+            raise OllamaResponseError(self.last_error) from exc
+        except OllamaError:
+            self.state = self.STATE_INFERENCE_FAILED
+            raise
+        except Exception as exc:
+            self.state = self.STATE_INFERENCE_FAILED
+            self.last_error = f"Failed to parse local Ollama response: {exc}"
+            raise OllamaResponseError(self.last_error) from exc
+
+    def generate_with_tools(
+        self,
+        messages: List[Message],
+        *,
+        tools: Optional[List[types.Tool]] = None,
+    ) -> GeminiTurnResult:
+        target_model = self._resolve_model()
+        if not target_model:
+            self.state = self.STATE_INFERENCE_FAILED
+            raise OllamaUnavailableError(
+                f"Configured local Ollama model '{self.configured_model or 'qwen'}' is not available at {self.base_url}."
+            )
+
+        content, calls, latency_ms = self._post_chat(
+            model=target_model,
+            messages=messages,
+            tools=tools,
+        )
         return GeminiTurnResult(
             text="" if calls else content,
             function_calls=calls,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            latency_ms=latency_ms,
             model=target_model,
         )
 
     def chat(self, messages: List[Message]) -> str:
         target_model = self._resolve_model()
         if not target_model:
-            raise RuntimeError("No local Ollama model is available.")
-        resp = httpx.post(
-            f"{self.base_url}/api/chat",
-            json={"model": target_model, "messages": messages, "stream": False},
-            timeout=self.timeout_seconds,
-        )
-        resp.raise_for_status()
-        return str(resp.json().get("message", {}).get("content", "")).strip()
+            self.state = self.STATE_INFERENCE_FAILED
+            raise OllamaUnavailableError(
+                f"Configured local Ollama model '{self.configured_model or 'qwen'}' is not available at {self.base_url}."
+            )
+        content, _, _ = self._post_chat(model=target_model, messages=messages, tools=None)
+        return content
 
 
 class AIProviderManager:
@@ -400,13 +653,14 @@ class AIProviderManager:
         # ── Step 3: Local Ollama / Qwen (Private & Adaptive only; NEVER Internet)
         ollama_permitted, _ = self.mode_manager.validate_provider_request("ollama")
         allow_local = ollama_permitted and (op_mode == "private" or self.local_fallback_enabled)
+        ollama_failure_reason = ""
         if allow_local and self.fallback is not None and self.fallback.is_available():
-            local_model = getattr(self.fallback, "model", "") or "Qwen"
+            local_model = getattr(self.fallback, "model", "") or settings.ollama_model or "Qwen"
             self._emit_status(
                 status_callback,
                 "ollama",
                 "running",
-                f"Local Ollama ({local_model}) is running",
+                f"Ollama / {local_model} — Local inference started",
             )
             try:
                 turn = self.fallback.generate_with_tools(messages, tools=tools)
@@ -416,23 +670,50 @@ class AIProviderManager:
                     fallback_used=(op_mode != "private"),
                     failed_providers=failed_providers,
                 )
+            except OllamaTimeoutError as exc:
+                failed_providers.append("ollama")
+                ollama_failure_reason = str(exc)
+                logger.warning("Local Ollama inference timed out: %s", exc)
+                self._emit_status(
+                    status_callback,
+                    "ollama",
+                    "timeout",
+                    f"Ollama / {local_model} — Local inference timed out",
+                )
+            except OllamaResponseError as exc:
+                failed_providers.append("ollama")
+                ollama_failure_reason = str(exc)
+                logger.warning("Local Ollama response parsing failed: %s", exc)
+                self._emit_status(
+                    status_callback,
+                    "ollama",
+                    "error",
+                    f"Ollama / {local_model} — Local inference failed",
+                )
             except Exception as exc:
                 failed_providers.append("ollama")
+                ollama_failure_reason = str(exc)
                 logger.warning("Local Ollama fallback failed: %s", exc)
                 self._emit_status(
                     status_callback,
                     "ollama",
                     "unavailable",
-                    "Local Ollama model failed to respond.",
+                    f"Ollama / {local_model} — Local inference failed",
                 )
 
         # ── All Permitted Providers Unavailable ───────────────────────────────
         if op_mode == "private":
-            user_msg = (
-                "Private Mode is active and external Cloud AI (Groq/Gemini) is blocked. "
-                "Local Ollama / Qwen is currently unavailable or not running. "
-                "Start Ollama with your Qwen model or switch to Adaptive/Internet Mode."
-            )
+            if ollama_failure_reason:
+                user_msg = (
+                    f"Private Mode is active (external Cloud AI blocked). "
+                    f"Local Ollama / Qwen encountered an error: {ollama_failure_reason}"
+                )
+            else:
+                user_msg = (
+                    "Private Mode is active and external Cloud AI (Groq/Gemini) is blocked. "
+                    "Local Ollama / Qwen is currently unavailable or not running. "
+                    "Start Ollama with your Qwen model or switch to Adaptive/Internet Mode."
+                )
         elif failed_providers == ["gemini"]:
             user_msg = "Gemini is not responding right now. Please try again shortly."
         else:

@@ -188,6 +188,41 @@ class Settings:
         return os.getenv("OLLAMA_MODEL", "").strip()
 
     @property
+    def ollama_temperature(self) -> float:
+        try:
+            return float(os.getenv("OLLAMA_TEMPERATURE", "0.2"))
+        except ValueError:
+            return 0.2
+
+    @property
+    def ollama_context(self) -> int:
+        try:
+            return max(512, int(os.getenv("OLLAMA_CONTEXT", "8192")))
+        except ValueError:
+            return 8192
+
+    @property
+    def ollama_connect_timeout_seconds(self) -> float:
+        try:
+            return max(1.0, float(os.getenv("OLLAMA_CONNECT_TIMEOUT_SECONDS", "5.0")))
+        except ValueError:
+            return 5.0
+
+    @property
+    def ollama_health_timeout_seconds(self) -> float:
+        try:
+            return max(1.0, float(os.getenv("OLLAMA_HEALTH_TIMEOUT_SECONDS", "3.0")))
+        except ValueError:
+            return 3.0
+
+    @property
+    def ollama_inference_timeout_seconds(self) -> float:
+        try:
+            return max(15.0, float(os.getenv("OLLAMA_INFERENCE_TIMEOUT_SECONDS", "180.0")))
+        except ValueError:
+            return 180.0
+
+    @property
     def gemini_enabled(self) -> bool:
         return os.getenv("GEMINI_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 

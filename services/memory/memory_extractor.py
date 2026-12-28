@@ -71,6 +71,11 @@ _SENSITIVE_VALUE_RE = re.compile(
     re.I,
 )
 
+_EDUCATION_RE = re.compile(
+    r"\bi\s+(?:am\s+)?(?:currently\s+)?(?:pursuing|studying|doing)\s+(?P<deg>[^.!?\n]{2,50}?)(?:\s+(?:in|at|from)\s+(?P<inst>[^.!?\n]{2,70}))?(?:[.!?]|$)",
+    re.I,
+)
+
 _NAME_BLACKLIST = {
     "feeling",
     "distressed",
@@ -203,6 +208,15 @@ class MemoryExtractor:
         location = self._match_location(text)
         if location:
             updates["location"] = location
+
+        edu = _EDUCATION_RE.search(text)
+        if edu:
+            deg = self._clean_value(edu.group("deg") or "")
+            inst = self._clean_value(edu.group("inst") or "")
+            if deg:
+                updates["education_status"] = f"Currently pursuing {deg}"
+            if inst:
+                updates["institution"] = inst
 
         return {k: v for k, v in updates.items() if v}
 

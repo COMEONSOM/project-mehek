@@ -99,6 +99,7 @@ htmlcov/
 # =========================
 # Local runtime data
 # =========================
+data/
 data/memory/
 data/sessions/
 <<<<<<< HEAD
@@ -181,3 +182,6 @@ core/**/__pycache__/
 
 # Deployment / local debug artifacts
 firebase-debug.log
+
+# Private Only Mehek Engineering Documentation
+/docs/
